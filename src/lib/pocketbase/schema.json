@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-05T19:45:37.521Z",
+  "generatedAt": "2026-12-05T20:05:24.506Z",
   "collections": [
     {
       "name": "users",
@@ -1385,6 +1385,118 @@
         "CREATE INDEX idx_meta_events_wamid ON meta_webhook_events (wamid)",
         "CREATE INDEX idx_meta_events_created ON meta_webhook_events (created DESC)"
       ]
+    },
+    {
+      "name": "selftestmeta_tmp",
+      "type": "base",
+      "apiRules": {
+        "list": null,
+        "view": null,
+        "create": null,
+        "update": null,
+        "delete": null
+      },
+      "fields": [
+        {
+          "name": "secrets_verify",
+          "type": "bool",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "secrets_secret",
+          "type": "bool",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "status_a",
+          "type": "number",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "body_a",
+          "type": "text",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "err_a",
+          "type": "text",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "status_b",
+          "type": "number",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "body_b",
+          "type": "text",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "err_b",
+          "type": "text",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "status_c",
+          "type": "number",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "body_c",
+          "type": "text",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "err_c",
+          "type": "text",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "status_d",
+          "type": "number",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "body_d",
+          "type": "text",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "err_d",
+          "type": "text",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "created",
+          "type": "autodate",
+          "required": false,
+          "system": false,
+          "autodateTriggers": ["onCreate"]
+        },
+        {
+          "name": "updated",
+          "type": "autodate",
+          "required": false,
+          "system": false,
+          "autodateTriggers": ["onCreate", "onUpdate"]
+        }
+      ],
+      "indexes": []
     }
   ]
 }

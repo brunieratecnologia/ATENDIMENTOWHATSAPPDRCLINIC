@@ -54,14 +54,14 @@ routerAdd('GET', '/backend/v1/meta/webhook', (e) => {
   }
 
   // A Meta espera o challenge como texto puro (text/plain), não JSON.
-  e.response.header().set('Content-Type', 'text/plain; charset=utf-8')
-  return e.json(200, challenge)
+  return e.string(200, challenge)
 })
 
 // POST — eventos assinados pela Meta. Assinatura = "sha256=" + hex(HMAC-SHA256(app_secret, raw_body)).
 routerAdd('POST', '/backend/v1/meta/webhook', (e) => {
   // CORPO BRUTO — a assinatura é sempre calculada sobre o raw body, antes de qualquer parse.
-  const rawBody = String(e.request.body() || '')
+  // e.request.body é um ReadCloser (não função) — lê-se com readerToString.
+  const rawBody = readerToString(e.request.body)
 
   const sigHeader = e.request.header.get('X-Hub-Signature-256') || ''
 
