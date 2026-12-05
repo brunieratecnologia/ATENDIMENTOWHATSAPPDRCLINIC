@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-11-02T23:18:45.925Z",
+  "generatedAt": "2026-12-05T19:45:37.521Z",
   "collections": [
     {
       "name": "users",
@@ -1287,6 +1287,103 @@
       "indexes": [
         "CREATE INDEX idx_crm_stages_account ON crm_stages (account_id)",
         "CREATE UNIQUE INDEX idx_crm_stages_acc_key ON crm_stages (account_id, key)"
+      ]
+    },
+    {
+      "name": "meta_webhook_events",
+      "type": "base",
+      "apiRules": {
+        "list": null,
+        "view": null,
+        "create": null,
+        "update": null,
+        "delete": null
+      },
+      "fields": [
+        {
+          "name": "object",
+          "type": "text",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "field",
+          "type": "text",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "event_type",
+          "type": "text",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "wamid",
+          "type": "text",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "message_type",
+          "type": "text",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "delivery_status",
+          "type": "text",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "sender_phone_hash",
+          "type": "text",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "sender_display",
+          "type": "text",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "messages_count",
+          "type": "number",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "statuses_count",
+          "type": "number",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "accepted",
+          "type": "bool",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "created",
+          "type": "autodate",
+          "required": false,
+          "system": false,
+          "autodateTriggers": ["onCreate"]
+        },
+        {
+          "name": "updated",
+          "type": "autodate",
+          "required": false,
+          "system": false,
+          "autodateTriggers": ["onCreate", "onUpdate"]
+        }
+      ],
+      "indexes": [
+        "CREATE INDEX idx_meta_events_wamid ON meta_webhook_events (wamid)",
+        "CREATE INDEX idx_meta_events_created ON meta_webhook_events (created DESC)"
       ]
     }
   ]
