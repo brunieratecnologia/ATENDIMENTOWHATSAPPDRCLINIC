@@ -5,10 +5,17 @@
  * Rotas:
  *   POST /backend/v1/maestro/send     → cria registro pending em maestro_events,
  *                                       faz POST autenticado ao webhook do Maestro
- *                                       (header X-Webhook-Secret) e atualiza status.
- *   POST /backend/v1/maestro/callback → recebe a resposta assíncrona do Maestro,
- *                                       valida segredo + request_id/conversation_id,
- *                                       recusa duplicados.
+ *                                       (header X-Webhook-Secret) com o contrato
+ *                                       {request_id, conversation_id, patient,
+ *                                        message{text,received_at}, conversation_state}
+ *                                       e atualiza o status.
+ *   POST /backend/v1/maestro/callback → recebe a resposta assíncrona do Maestro
+ *                                       {request_id, conversation_id, status, reply,
+ *                                        conversation_state, actions, needs_human}.
+ *                                       Grava, CONFIRMA a gravação no banco e só então
+ *                                       responde 200. 401 sem segredo, 400 payload
+ *                                       inválido, 404 request_id desconhecido, 409
+ *                                       duplicado/conversation_id divergente.
  *   GET  /backend/v1/maestro/ping     → teste MANUAL do callback (não é cron/job
  *                                       agendado; só roda ao clicar no botão da UI).
  *
@@ -18,8 +25,8 @@
  *   DRCLINIC_CALLBACK_SECRET — validado no callback (cadastrar no painel; enquanto
  *                              ausente, callback responde 500 "server misconfigured")
  *
- * Importante: cada callback roda em uma VM JSVM isolada — nenhuma função/variável
- * de nível superior é compartilhada; toda a lógica fica inline no callback.
+ * Importante: cada handler roda em uma VM JSVM isolada — nenhuma função/variável
+ * de nível superior é compartilhada; toda a lógica fica inline em cada handler.
  */
 
 // POST /backend/v1/maestro/send — envia mensagem fictícia ao webhook do Maestro.
@@ -94,8 +101,11 @@ routerAdd('POST', '/backend/v1/maestro/send', (e) => {
   rec.set('status', 'pending')
   $app.save(rec)
 
-  // POST autenticado ao webhook do Maestro. O header X-Webhook-Secret NUNCA
-  // aparece no payload, resposta ou log.
+  const receivedAt = new Date().toISOString()
+
+  // POST autenticado ao webhook do Maestro. Contrato: dados FICTÍCIOS apenas.
+  // O header X-Webhook-Secret NUNCA aparece no payload, resposta ou log; a URL
+  // de callback também não é enviada no payload.
   let res
   try {
     res = $http.send({
@@ -108,9 +118,20 @@ routerAdd('POST', '/backend/v1/maestro/send', (e) => {
       body: JSON.stringify({
         request_id: requestId,
         conversation_id: conversationId,
-        message: message,
-        source: 'drclinic-connect-homologacao',
-        timestamp: new Date().toISOString(),
+        patient: {
+          name: 'Paciente Fictício Homologação',
+          phone: '+5511900000000',
+          is_fictitious: true,
+        },
+        message: {
+          text: message,
+          received_at: receivedAt,
+        },
+        conversation_state: {
+          stage: 'novo_contato',
+          modality: 'consulta',
+          proposed_slot: null,
+        },
       }),
       timeout: 15,
     })
@@ -185,14 +206,8 @@ routerAdd('POST', '/backend/v1/maestro/callback', (e) => {
   } catch (_) {
     payload = null
   }
-  if (!payload || typeof payload !== 'object') {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
     return e.json(400, { error: 'invalid json body' })
-  }
-
-  const requestId = String(payload.request_id || '')
-  const conversationId = String(payload.conversation_id || '')
-  if (requestId === '' || conversationId === '') {
-    return e.json(400, { error: 'request_id e conversation_id são obrigatórios' })
   }
 
   // O segredo do callback nunca deve trafegar no payload.
@@ -201,7 +216,59 @@ routerAdd('POST', '/backend/v1/maestro/callback', (e) => {
     return e.json(400, { error: 'secret must not be sent in payload' })
   }
 
-  // Correspondência request_id ↔ conversation_id (checagem explícita).
+  const requestId = typeof payload.request_id === 'string' ? payload.request_id.trim() : ''
+  const conversationId =
+    typeof payload.conversation_id === 'string' ? payload.conversation_id.trim() : ''
+  if (requestId === '' || conversationId === '') {
+    return e.json(400, { error: 'request_id e conversation_id são obrigatórios' })
+  }
+
+  // Validação do contrato de retorno (campos opcionais, mas tipados).
+  if (
+    payload.status !== undefined &&
+    payload.status !== null &&
+    typeof payload.status !== 'string'
+  ) {
+    return e.json(400, { error: 'status inválido' })
+  }
+  const remoteStatus =
+    typeof payload.status === 'string' && payload.status.trim() !== ''
+      ? payload.status.trim().toLowerCase()
+      : 'completed'
+  let finalStatus = ''
+  if (['completed', 'ok', 'success', 'done'].indexOf(remoteStatus) !== -1) {
+    finalStatus = 'completed'
+  } else if (['error', 'failed'].indexOf(remoteStatus) !== -1) {
+    finalStatus = 'error'
+  } else {
+    return e.json(400, { error: 'status não reconhecido' })
+  }
+  if (payload.reply !== undefined && payload.reply !== null && typeof payload.reply !== 'string') {
+    return e.json(400, { error: 'reply inválido' })
+  }
+  if (
+    payload.conversation_state !== undefined &&
+    payload.conversation_state !== null &&
+    (typeof payload.conversation_state !== 'object' || Array.isArray(payload.conversation_state))
+  ) {
+    return e.json(400, { error: 'conversation_state inválido' })
+  }
+  if (
+    payload.actions !== undefined &&
+    payload.actions !== null &&
+    !Array.isArray(payload.actions)
+  ) {
+    return e.json(400, { error: 'actions inválido' })
+  }
+  if (
+    payload.needs_human !== undefined &&
+    payload.needs_human !== null &&
+    typeof payload.needs_human !== 'boolean'
+  ) {
+    return e.json(400, { error: 'needs_human inválido' })
+  }
+
+  // Correspondência request_id ↔ conversation_id.
   let rec
   try {
     rec = $app.findFirstRecordByFilter('maestro_events', 'request_id = {:rid}', { rid: requestId })
@@ -221,9 +288,9 @@ routerAdd('POST', '/backend/v1/maestro/callback', (e) => {
     return e.json(409, { error: 'conversation_id mismatch' })
   }
 
-  // Recusa duplicados (checagem explícita; o índice único em request_id é a
-  // barreira estrutural contra segundo registro).
-  if (rec.getString('status') === 'completed') {
+  // Recusa duplicados: qualquer estado terminal já gravado.
+  const currentStatus = rec.getString('status')
+  if (currentStatus === 'completed' || currentStatus === 'error') {
     console.log(
       '[maestro/callback] resposta duplicada recusada',
       JSON.stringify({ request_id: requestId }),
@@ -231,19 +298,53 @@ routerAdd('POST', '/backend/v1/maestro/callback', (e) => {
     return e.json(409, { error: 'duplicate response for request_id' })
   }
 
-  // Grava a resposta recebida (corpo bruto truncado a 4000 chars).
-  const responseBody = String(rawBody || '').slice(0, 4000)
+  // Conteúdo gravado: campos validados, serializados (máx. 4000 chars).
+  const stored = {
+    status: finalStatus,
+    reply: typeof payload.reply === 'string' ? payload.reply : null,
+    conversation_state: payload.conversation_state || null,
+    actions: Array.isArray(payload.actions) ? payload.actions : [],
+    needs_human: payload.needs_human === true,
+  }
+  const responseBody = JSON.stringify(stored).slice(0, 4000)
+  const errorText =
+    finalStatus === 'error' ? String(payload.reply || 'Maestro retornou erro').slice(0, 1000) : ''
 
-  rec.set('status', 'completed')
+  rec.set('status', finalStatus)
   rec.set('response_body', responseBody)
   rec.set('response_status', 200)
-  $app.save(rec)
+  rec.set('error', errorText)
+  try {
+    $app.save(rec)
+  } catch (err) {
+    console.error('[maestro/callback] falha ao gravar', JSON.stringify({ request_id: requestId }))
+    return e.json(500, { error: 'persist failed' })
+  }
+
+  // Confirma a gravação no banco antes de responder 200.
+  let confirmed = null
+  try {
+    confirmed = $app.findRecordById('maestro_events', rec.id)
+  } catch (_) {
+    confirmed = null
+  }
+  if (
+    !confirmed ||
+    confirmed.getString('status') !== finalStatus ||
+    confirmed.getString('response_body') !== responseBody
+  ) {
+    console.error(
+      '[maestro/callback] gravação não confirmada',
+      JSON.stringify({ request_id: requestId }),
+    )
+    return e.json(500, { error: 'persist not confirmed' })
+  }
 
   console.log(
-    '[maestro/callback] resposta aceita',
-    JSON.stringify({ request_id: requestId, conversation_id: conversationId }),
+    '[maestro/callback] resposta gravada e confirmada',
+    JSON.stringify({ request_id: requestId, conversation_id: conversationId, status: finalStatus }),
   )
-  return e.json(200, { received: true })
+  return e.json(200, { received: true, request_id: requestId, status: finalStatus })
 })
 
 // GET /backend/v1/maestro/ping — TESTE MANUAL do callback (não é cron/job
@@ -286,7 +387,11 @@ routerAdd('GET', '/backend/v1/maestro/ping', (e) => {
   const callbackBody = JSON.stringify({
     request_id: requestId,
     conversation_id: conversationId,
-    result: 'ok',
+    status: 'completed',
+    reply: '(ping interno — resposta fictícia)',
+    conversation_state: { stage: 'novo_contato', modality: 'consulta', proposed_slot: null },
+    actions: [],
+    needs_human: false,
   })
 
   const results = []

@@ -33,6 +33,17 @@ function StatusBadge({ status }: { status: MaestroEvent['status'] }) {
   return <Badge variant={meta.variant}>{meta.label}</Badge>
 }
 
+// Extrai o texto da resposta gravada pelo callback (JSON); cai no bruto se não for JSON.
+function parseReply(raw: string): string {
+  try {
+    const parsed = JSON.parse(raw) as { reply?: unknown }
+    if (parsed && typeof parsed.reply === 'string' && parsed.reply !== '') return parsed.reply
+    return '(resposta sem texto de reply)'
+  } catch {
+    return raw
+  }
+}
+
 function formatTimestamp(value?: string) {
   if (!value) return '—'
   const date = new Date(value)
@@ -72,6 +83,20 @@ export default function Homologacao() {
     },
     !!user,
   )
+
+  // Enquanto houver envio sem resposta final, consulta o banco periodicamente:
+  // assim a tela sai de "Processando" mesmo se o evento realtime não chegar.
+  const hasOpenEvent = useMemo(
+    () => events.some((ev) => ev.status === 'pending' || ev.status === 'processing'),
+    [events],
+  )
+  useEffect(() => {
+    if (!user || !hasOpenEvent) return
+    const timer = window.setInterval(() => {
+      loadEvents()
+    }, 3000)
+    return () => window.clearInterval(timer)
+  }, [user, hasOpenEvent, loadEvents])
 
   const handleSend = async () => {
     const trimmed = message.trim()
@@ -223,9 +248,15 @@ export default function Homologacao() {
                           <span>HTTP {ev.response_status}</span>
                         )}
                       </div>
+                      {ev.status === 'processing' && (
+                        <p className="flex items-center gap-2 text-xs text-muted-foreground">
+                          <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+                          Aguardando a resposta do Maestro…
+                        </p>
+                      )}
                       {ev.status === 'completed' && ev.response_body && (
-                        <div className="rounded-lg bg-muted/60 p-3 text-xs font-mono whitespace-pre-wrap break-all">
-                          {ev.response_body}
+                        <div className="rounded-lg bg-muted/60 p-3 text-xs whitespace-pre-wrap break-words">
+                          {parseReply(ev.response_body)}
                         </div>
                       )}
                       {ev.status === 'error' && ev.error && (
