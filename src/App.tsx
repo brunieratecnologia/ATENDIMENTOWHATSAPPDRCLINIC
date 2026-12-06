@@ -17,6 +17,7 @@ import Equipe from './pages/Equipe'
 import Homologacao from './pages/Homologacao'
 import RedefinirSenha from './pages/RedefinirSenha'
 import NotFound from './pages/NotFound'
+import { PocketBaseConfirmFallback, RedefinirSenhaFromPath } from './pages/PocketBaseRedirects'
 
 const ProtectedRoute = () => {
   const { user, loading } = useAuth()
@@ -28,7 +29,7 @@ const ProtectedRoute = () => {
 const App = () => (
   <AuthProvider>
     <AppProvider>
-      <BrowserRouter future={{ v7_startTransition: false, v7_relativeSplatPath: false }}>
+      <BrowserRouter>
         <TooltipProvider>
           <Toaster />
           <Sonner />
@@ -51,6 +52,15 @@ const App = () => (
 
             {/* Redefinição de senha (link do e-mail do PocketBase) */}
             <Route path="/redefinir-senha" element={<RedefinirSenha />} />
+
+            {/* Link nativo do PocketBase (/_/#/auth/confirm-password-reset/{TOKEN})
+                ou fallbacks do servidor: leva à página de redefinição quando o
+                token vem na URL, à home caso contrário. */}
+            <Route path="/_/*" element={<PocketBaseConfirmFallback />} />
+            <Route
+              path="/auth/confirm-password-reset/:token"
+              element={<RedefinirSenhaFromPath />}
+            />
 
             <Route path="*" element={<NotFound />} />
           </Routes>

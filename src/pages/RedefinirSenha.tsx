@@ -1,4 +1,4 @@
-import { useEffect, useId, useState } from 'react'
+import { useEffect, useId, useMemo, useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { z } from 'zod'
 import { toast } from 'sonner'
@@ -21,8 +21,19 @@ const resetSchema = z
 export default function RedefinirSenha() {
   const navigate = useNavigate()
   const [searchParams] = useSearchParams()
-  const token = searchParams.get('token') || ''
   const { confirmPasswordReset } = useAuth()
+
+  // O token chega de três formas, conforme o link do e-mail:
+  // 1) ?token=... (template customizado do app — /redefinir-senha?token={TOKEN})
+  // 2) #token=... (fragmento simples)
+  // 3) #/auth/confirm-password-reset/{TOKEN} (formato do link nativo PocketBase)
+  const token = useMemo(() => {
+    const fromQuery = searchParams.get('token')
+    if (fromQuery) return fromQuery
+    const hash = window.location.hash || ''
+    const match = hash.match(/^#token=(.+)$/) || hash.match(/confirm-password-reset\/([^/?#]+)$/)
+    return match ? decodeURIComponent(match[1]) : ''
+  }, [searchParams])
 
   const uid = useId()
   const idPassword = `${uid}-password`
