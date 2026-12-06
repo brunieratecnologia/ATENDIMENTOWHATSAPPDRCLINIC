@@ -15,6 +15,8 @@ export interface MaestroEvent {
   // v0.0.13 — continuidade de conversa / isolamento por paciente
   patient_key?: string
   conversation_state?: string
+  // v0.0.14 — nome informado pelo paciente, persistido no contexto da conversa
+  patient_name?: string
   created: string
   updated: string
 }

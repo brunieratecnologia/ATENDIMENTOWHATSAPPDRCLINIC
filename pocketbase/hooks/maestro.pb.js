@@ -16,6 +16,10 @@
  *                                       todas as mensagens seguintes do mesmo paciente;
  *                                       o conversation_state gravado pela última
  *                                       resposta do Maestro é recuperado e reenviado.
+ *                                       v0.0.14: o nome informado pelo paciente é
+ *                                       extraído da mensagem e persistido (coluna
+ *                                       patient_name) e reenviado em patient.name
+ *                                       nas mensagens seguintes.
  *   POST /backend/v1/maestro/callback → recebe a resposta assíncrona do Maestro
  *                                       {request_id, conversation_id, status, reply,
  *                                        conversation_state, actions, needs_human}.
@@ -29,6 +33,9 @@
  *                                       com revalidação do último evento — uma
  *                                       resposta atrasada ou concorrente não sobrescreve
  *                                       um estado mais recente da mesma conversa).
+ *                                       v0.0.14: quando o Maestro devolve o nome no
+ *                                       retorno (payload.patient.name), persiste em
+ *                                       patient_name — nunca apaga um nome já gravado.
  *   GET  /backend/v1/maestro/ping     → teste MANUAL do callback (não é cron/job
  *                                       agendado; só roda ao clicar no botão da UI).
  *
@@ -36,6 +43,15 @@
  *   DRCLINIC_WEBHOOK_URL     — URL do webhook do Maestro (já cadastrado)
  *   DRCLINIC_WEBHOOK_SECRET  — valor do header X-Webhook-Secret (já cadastrado)
  *   DRCLINIC_CALLBACK_SECRET — validado no callback (cadastrado no painel)
+ *
+ * v0.0.14: nome do paciente no contexto da conversa. O conversation_state do
+ * Maestro não traz o nome — ele é extraído da própria mensagem do paciente
+ * (padrões "Meu nome é X", "sou o/a X", "chamo-me X", "me chamo X") e
+ * persistido na coluna patient_name do registro (mig. 0063). Nas mensagens
+ * seguintes, o nome vem do contexto da conversa (último patient_name gravado)
+ * e vai em patient.name — nunca um nome fixo. O callback também persiste
+ * patient_name quando o Maestro o devolve (payload.patient.name), sem nunca
+ * deixar o campo vazio depois de preenchido.
  *
  * Importante: cada handler roda em uma VM JSVM isolada — nenhuma função/variável
  * de nível superior é compartilhada; toda a lógica fica inline em cada handler.
@@ -107,19 +123,44 @@ routerAdd('POST', '/backend/v1/maestro/send', (e) => {
     accountId = member.getString('account_id')
   } catch (_) {}
 
-  // Patient fictício por chave — nenhum dado real.
-  let patientName = 'Paciente Fictício Homologação'
+  // Paciente fictício por chave — nenhum dado real. O NOME nunca é fixo: parte
+  // vazio e só é enviado se existir no contexto da conversa (v0.0.14).
   let patientPhone = '+5511900000000'
   if (patientKey === 'B') {
-    patientName = 'Paciente Fictício Homologação B'
     patientPhone = '+5511900000001'
   }
 
-  // ── Transação: gera/recupera conversation_id e lê o último estado da conversa
-  // de forma atômica (duas mensagens simultâneas não corrompem o histórico).
+  // v0.0.14 — nome do paciente extraído da própria mensagem (inline: a VM JSVM
+  // não compartilha funções de nível superior entre handlers). Tolerante a
+  // acentos, pontuação final e maiúsculas. Só casa a APRESENTAÇÃO do nome —
+  // "confirme meu nome" ou "atualize meu cadastro" não extraem nada.
+  const NAME_WORD = "[A-Za-zÀ-ÖØ-öø-ÿ]{2,}(?:['’ ][A-Za-zÀ-ÖØ-öø-ÿ]{2,})*"
+  const NAME_PATTERNS = [
+    new RegExp('meu nome (?:e|é|eh)\\s+' + NAME_WORD, 'i'),
+    new RegExp('(?:^|\\s)(?:sou o|sou a|aqui (?:e|é) o|aqui (?:e|é) a)\\s+' + NAME_WORD, 'i'),
+    new RegExp('(?:me|meu) chamo\\s+' + NAME_WORD, 'i'),
+    new RegExp('chamo-me\\s+' + NAME_WORD, 'i'),
+    new RegExp('pode me chamar de\\s+' + NAME_WORD, 'i'),
+  ]
+  function extractPatientNameInline(text) {
+    if (!text) return ''
+    for (let p = 0; p < NAME_PATTERNS.length; p++) {
+      const m = text.match(NAME_PATTERNS[p])
+      if (m && m[1]) {
+        const name = m[1].trim().replace(/[.,!?;:]+$/, '')
+        if (name.length >= 2 && name.length <= 100) return name
+      }
+    }
+    return ''
+  }
+
+  // ── Transação: gera/recupera conversation_id e lê o último estado e o último
+  // nome da conversa de forma atômica (duas mensagens simultâneas não corrompem
+  // o histórico).
   let requestId = ''
   let conversationId = ''
   let conversationState = null
+  let contextName = ''
   let sentAt = ''
 
   $app.runInTransaction((txApp) => {
@@ -143,32 +184,50 @@ routerAdd('POST', '/backend/v1/maestro/send', (e) => {
       conversationId = 'conv_' + patientKey.toLowerCase() + '_' + requestId
     }
 
-    // (2) último estado da conversa (recuperado do registro mais recente que a
-    // tenha — gravado pelo callback). Ordena por created DESC, empate → id DESC.
+    // (2) último estado e último nome da conversa (do registro mais recente que
+    // os tenha — estado gravado pelo callback, nome por envio/callback).
+    // Ordena por created DESC, empate → id DESC.
     try {
       const rows = txApp.findRecordsByFilter(
         'maestro_events',
         'conversation_id = {:cid} && user_id = {:uid} && patient_key = {:pk}',
         '-created,id',
-        1,
+        20,
         0,
         { cid: conversationId, uid: auth.id, pk: patientKey },
       )
-      if (rows.length > 0) {
-        const rawState = rows[0].getString('conversation_state')
-        if (rawState !== '') {
-          const parsed = JSON.parse(rawState)
-          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-            conversationState = parsed
+      for (let i = 0; i < rows.length; i++) {
+        if (conversationState === null) {
+          const rawState = rows[i].getString('conversation_state')
+          if (rawState !== '') {
+            try {
+              const parsed = JSON.parse(rawState)
+              if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                conversationState = parsed
+              }
+            } catch (_) {}
           }
         }
+        if (contextName === '') {
+          const rawName = rows[i].getString('patient_name')
+          if (rawName !== '') contextName = rawName
+        }
+        if (conversationState !== null && contextName !== '') break
       }
     } catch (_) {
       // Primeira mensagem da conversa — sem estado anterior.
       conversationState = null
+      contextName = ''
     }
 
-    // (3) request_id sempre NOVO para cada mensagem (nunca reutilizado).
+    // (3) nome extraído da PRÓPRIA mensagem sobrepõe o contexto (o paciente
+    // acabou de corrigir o nome) — tolerante a acento/pontuação/maiúsculas.
+    const extractedName = extractPatientNameInline(message)
+    if (extractedName !== '') {
+      contextName = extractedName
+    }
+
+    // (4) request_id sempre NOVO para cada mensagem (nunca reutilizado).
     if (requestId === '') {
       requestId =
         'req_' + auth.id.slice(0, 8) + '_' + Date.now() + '_' + Math.floor(Math.random() * 100000)
@@ -177,8 +236,10 @@ routerAdd('POST', '/backend/v1/maestro/send', (e) => {
       throw new BadRequestError('Falha ao gerar request_id único')
     }
 
-    // (4) registra pending dentro da transação (índice único em request_id,
-    // garante unicidade mesmo com envios simultâneos).
+    // (5) registra pending dentro da transação (índice único em request_id,
+    // garante unicidade mesmo com envios simultâneos). O nome resolvido para
+    // ESTA mensagem é persistido na coluna patient_name (mig. 0063) — é dele
+    // que as mensagens seguintes da conversa vão recuperar o nome.
     const col = txApp.findCollectionByNameOrId('maestro_events')
     const rec = new Record(col)
     rec.set('user_id', auth.id)
@@ -186,6 +247,7 @@ routerAdd('POST', '/backend/v1/maestro/send', (e) => {
     rec.set('request_id', requestId)
     rec.set('conversation_id', conversationId)
     rec.set('patient_key', patientKey)
+    rec.set('patient_name', contextName)
     rec.set('message', message)
     rec.set('status', 'pending')
     txApp.save(rec)
@@ -206,11 +268,14 @@ routerAdd('POST', '/backend/v1/maestro/send', (e) => {
         'Content-Type': 'application/json',
         'X-Webhook-Secret': webhookSecret,
       },
+      // v0.0.14 — patient.name: SOMENTE o nome informado pelo paciente e
+      // recuperado do contexto da conversa (extraído nesta mensagem ou de uma
+      // anterior). Sem nome no contexto, o campo vai vazio — nunca um nome fixo.
       body: JSON.stringify({
         request_id: requestId,
         conversation_id: conversationId,
         patient: {
-          name: patientName,
+          name: contextName,
           phone: patientPhone,
           is_fictitious: true,
         },
@@ -276,6 +341,7 @@ routerAdd('POST', '/backend/v1/maestro/send', (e) => {
       patient_key: patientKey,
       http_status: res.statusCode,
       has_state: conversationState !== null,
+      has_name: contextName !== '',
     }),
   )
 
@@ -403,6 +469,23 @@ routerAdd('POST', '/backend/v1/maestro/callback', (e) => {
     return e.json(409, { error: 'conversation_id mismatch' })
   }
 
+  // v0.0.14 — nome vindo do Maestro (payload.patient.name), se presente. É
+  // usado como fallback: só preenche patient_name se o registro ainda não tem
+  // um (o nome extraído da própria mensagem do paciente tem precedência).
+  let remoteName = ''
+  try {
+    if (
+      payload.patient &&
+      typeof payload.patient === 'object' &&
+      !Array.isArray(payload.patient) &&
+      typeof payload.patient.name === 'string'
+    ) {
+      remoteName = payload.patient.name.trim().slice(0, 200)
+    }
+  } catch (_) {
+    remoteName = ''
+  }
+
   // Conteúdo gravado: campos validados, serializados (máx. 4000 chars).
   const stored = {
     status: finalStatus,
@@ -419,6 +502,7 @@ routerAdd('POST', '/backend/v1/maestro/callback', (e) => {
   // só é atualizado se NENHUM evento mais recente da mesma conversa já gravou um
   // estado (uma resposta atrasada/concorrente não sobrescreve o estado atual).
   let stateSaved = false
+  let nameSaved = false
   try {
     $app.runInTransaction((txApp) => {
       let fresh = null
@@ -465,6 +549,14 @@ routerAdd('POST', '/backend/v1/maestro/callback', (e) => {
         }
       }
 
+      // Nome: grava se o registro ainda não tem — o nome extraído da própria
+      // mensagem (gravado no send) tem precedência sobre o devolvido pelo
+      // Maestro. NUNCA apaga um nome já preenchido.
+      if (fresh.getString('patient_name') === '' && remoteName !== '') {
+        fresh.set('patient_name', remoteName)
+        nameSaved = true
+      }
+
       fresh.set('status', finalStatus)
       fresh.set('response_body', responseBody)
       fresh.set('response_status', 200)
@@ -509,6 +601,7 @@ routerAdd('POST', '/backend/v1/maestro/callback', (e) => {
       conversation_id: conversationId,
       status: finalStatus,
       state_saved: stateSaved,
+      name_saved: nameSaved,
     }),
   )
   return e.json(200, { received: true, request_id: requestId, status: finalStatus })

@@ -29,6 +29,7 @@ import { getErrorMessage } from '@/lib/pocketbase/errors'
 import {
   computeCurrentState,
   conversationTitle,
+  deriveDiagnostics,
   formatStateValue,
   parseReply,
 } from '@/lib/maestro-state'
@@ -71,20 +72,27 @@ export default function Homologacao() {
     B: null,
   })
 
+  // Conversa ATUAL de cada paciente, derivada do BANCO: é a do evento mais
+  // recente (created DESC, empate → id DESC) — o mesmo critério do hook send.
+  // Assim, depois de reiniciar o navegador ou trocar de aba, a conversa ativa
+  // continua a mesma e o histórico NUNCA fica vazio por divergência de id
+  // (o estado local da sessão anterior não sobrevive a um recarregamento).
+  const deriveConversations = (data: MaestroEvent[]): Record<PatientKey, string | null> => {
+    const next: Record<PatientKey, string | null> = { A: null, B: null }
+    for (const ev of data) {
+      const pk = ev.patient_key
+      if (pk !== 'A' && pk !== 'B') continue
+      if (next[pk] === null) next[pk] = ev.conversation_id
+    }
+    return next
+  }
+
   const loadEvents = useCallback(async () => {
     try {
       const data = await listMaestroEvents()
       setEvents(data)
       // Filtra só eventos com patient_key definido (A/B) — pings/legados não entram.
-      setConversations((prev) => {
-        const next = { ...prev }
-        for (const ev of data) {
-          const pk = ev.patient_key
-          if (pk !== 'A' && pk !== 'B') continue
-          if (next[pk] === null || next[pk] === undefined) next[pk] = ev.conversation_id
-        }
-        return next
-      })
+      setConversations(deriveConversations(data))
     } catch (err) {
       console.error('Erro ao carregar histórico maestro_events')
     } finally {
@@ -137,9 +145,12 @@ export default function Homologacao() {
         description: `request_id: ${result.request_id} · HTTP ${result.webhook_http_status}`,
       })
       setMessage('')
-      if (!currentConv) {
-        setConversations((prev) => ({ ...prev, [selectedPatient]: result.conversation_id }))
-      }
+      // A conversa atual é sempre rederivada do banco (loadEvents) — nada é
+      // guardado só em estado local, então o id da tela nunca diverge do id
+      // que o hook grava (fonte do histórico vazio da v0.0.13). Enquanto
+      // loadEvents não chega, já sincroniza com o id confirmado pelo backend:
+      // o filtro do histórico usa este id e a mensagem enviada nunca "some".
+      setConversations((prev) => ({ ...prev, [selectedPatient]: result.conversation_id }))
       await loadEvents()
     } catch (err) {
       toast.error('Erro ao enviar ao Maestro', { description: getErrorMessage(err) })
@@ -198,6 +209,14 @@ export default function Homologacao() {
         .slice()
         .reverse(),
     [events, selectedPatient, conversations],
+  )
+
+  // Painel de diagnóstico: nome (persistido no problema 1), data e horário
+  // propostos (derivados do proposed_slot) e última atualização do registro.
+  const diagnostics = useMemo(
+    () =>
+      deriveDiagnostics(patientEvents.map((ev) => ({ ...ev, updated: ev.updated || ev.created }))),
+    [patientEvents],
   )
 
   // Outras conversas do mesmo paciente (para diagnóstico; clicáveis para retomar).
@@ -260,6 +279,12 @@ export default function Homologacao() {
             <p className="text-sm font-mono break-all" aria-live="polite">
               {conversations[selectedPatient] || '(nova — gerada no próximo envio)'}
             </p>
+            {otherConversations.length > 0 && (
+              <p className="text-xs text-muted-foreground">
+                {otherConversations.length} conversa(s) anterior(es) deste paciente — retomável(is)
+                em "Outras conversas", abaixo do histórico.
+              </p>
+            )}
           </div>
         </CardContent>
       </Card>
@@ -327,19 +352,19 @@ export default function Homologacao() {
             </div>
             <div>
               <dt className="text-xs text-muted-foreground">Data proposta</dt>
-              <dd className="font-medium">{formatStateValue(currentState?.proposed_date)}</dd>
+              <dd className="font-medium">{diagnostics.proposedDate}</dd>
             </div>
             <div>
               <dt className="text-xs text-muted-foreground">Horário proposto</dt>
-              <dd className="font-medium">{formatStateValue(currentState?.proposed_time)}</dd>
+              <dd className="font-medium">{diagnostics.proposedTime}</dd>
             </div>
             <div>
               <dt className="text-xs text-muted-foreground">Nome do paciente</dt>
-              <dd className="font-medium">{formatStateValue(currentState?.name)}</dd>
+              <dd className="font-medium">{diagnostics.patientName || '—'}</dd>
             </div>
             <div>
               <dt className="text-xs text-muted-foreground">Atualizado em</dt>
-              <dd className="font-medium">{formatTimestamp(currentState?.updated_at)}</dd>
+              <dd className="font-medium">{formatTimestamp(diagnostics.lastUpdated)}</dd>
             </div>
           </dl>
         </CardContent>

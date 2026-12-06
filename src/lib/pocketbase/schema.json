@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-06T14:52:45.337Z",
+  "generatedAt": "2026-12-06T18:54:27.112Z",
   "collections": [
     {
       "name": "users",
@@ -1586,6 +1586,12 @@
         },
         {
           "name": "conversation_state",
+          "type": "text",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "patient_name",
           "type": "text",
           "required": false,
           "system": false
