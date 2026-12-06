@@ -1,6 +1,15 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { toast } from 'sonner'
-import { Loader2, Send, ServerCrash, TestTube2 } from 'lucide-react'
+import {
+  Loader2,
+  MessageSquarePlus,
+  RefreshCw,
+  Send,
+  ServerCrash,
+  Stethoscope,
+  TestTube2,
+  User as UserIcon,
+} from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Badge } from '@/components/ui/badge'
@@ -17,6 +26,12 @@ import {
   type MaestroEvent,
 } from '@/services/maestro_service'
 import { getErrorMessage } from '@/lib/pocketbase/errors'
+import {
+  computeCurrentState,
+  conversationTitle,
+  formatStateValue,
+  parseReply,
+} from '@/lib/maestro-state'
 
 const STATUS_META: Record<
   MaestroEvent['status'],
@@ -28,20 +43,12 @@ const STATUS_META: Record<
   error: { label: 'Erro', variant: 'destructive' },
 }
 
+const PATIENTS = ['A', 'B'] as const
+type PatientKey = (typeof PATIENTS)[number]
+
 function StatusBadge({ status }: { status: MaestroEvent['status'] }) {
   const meta = STATUS_META[status] || { label: status, variant: 'outline' as const }
   return <Badge variant={meta.variant}>{meta.label}</Badge>
-}
-
-// Extrai o texto da resposta gravada pelo callback (JSON); cai no bruto se não for JSON.
-function parseReply(raw: string): string {
-  try {
-    const parsed = JSON.parse(raw) as { reply?: unknown }
-    if (parsed && typeof parsed.reply === 'string' && parsed.reply !== '') return parsed.reply
-    return '(resposta sem texto de reply)'
-  } catch {
-    return raw
-  }
 }
 
 function formatTimestamp(value?: string) {
@@ -58,11 +65,26 @@ export default function Homologacao() {
   const [pinging, setPinging] = useState(false)
   const [events, setEvents] = useState<MaestroEvent[]>([])
   const [loading, setLoading] = useState(true)
+  const [selectedPatient, setSelectedPatient] = useState<PatientKey>('A')
+  const [conversations, setConversations] = useState<Record<PatientKey, string | null>>({
+    A: null,
+    B: null,
+  })
 
   const loadEvents = useCallback(async () => {
     try {
       const data = await listMaestroEvents()
       setEvents(data)
+      // Filtra só eventos com patient_key definido (A/B) — pings/legados não entram.
+      setConversations((prev) => {
+        const next = { ...prev }
+        for (const ev of data) {
+          const pk = ev.patient_key
+          if (pk !== 'A' && pk !== 'B') continue
+          if (next[pk] === null || next[pk] === undefined) next[pk] = ev.conversation_id
+        }
+        return next
+      })
     } catch (err) {
       console.error('Erro ao carregar histórico maestro_events')
     } finally {
@@ -104,19 +126,32 @@ export default function Homologacao() {
       toast.error('Digite uma mensagem fictícia antes de enviar')
       return
     }
+    const currentConv = conversations[selectedPatient]
     setSending(true)
     try {
-      const result = await sendMaestroMessage(trimmed)
+      const result = await sendMaestroMessage(trimmed, {
+        patientKey: selectedPatient,
+        conversationId: currentConv || undefined,
+      })
       toast.success('Mensagem enviada ao Maestro', {
         description: `request_id: ${result.request_id} · HTTP ${result.webhook_http_status}`,
       })
       setMessage('')
+      if (!currentConv) {
+        setConversations((prev) => ({ ...prev, [selectedPatient]: result.conversation_id }))
+      }
       await loadEvents()
     } catch (err) {
       toast.error('Erro ao enviar ao Maestro', { description: getErrorMessage(err) })
     } finally {
       setSending(false)
     }
+  }
+
+  const handleNewConversation = (patient: PatientKey) => {
+    setConversations((prev) => ({ ...prev, [patient]: null }))
+    setMessage('')
+    toast.info(`Nova conversa aberta para o paciente ${patient}`)
   }
 
   const handlePing = async () => {
@@ -151,7 +186,30 @@ export default function Homologacao() {
     }
   }
 
-  const recent = useMemo(() => events.slice(0, 20), [events])
+  // Mensagens do paciente selecionado, da conversa atual (mais antiga primeiro).
+  const patientEvents = useMemo(
+    () =>
+      events
+        .filter((ev) => {
+          if (ev.patient_key !== selectedPatient) return false
+          const conv = conversations[selectedPatient]
+          return conv ? ev.conversation_id === conv : true
+        })
+        .slice()
+        .reverse(),
+    [events, selectedPatient, conversations],
+  )
+
+  // Outras conversas do mesmo paciente (para diagnóstico; clicáveis para retomar).
+  const otherConversations = useMemo(() => {
+    const conv = conversations[selectedPatient]
+    const seen = new Set<string>()
+    return events
+      .filter((ev) => ev.patient_key === selectedPatient && ev.conversation_id !== conv)
+      .filter((ev) => (seen.has(ev.conversation_id) ? false : (seen.add(ev.conversation_id), true)))
+  }, [events, selectedPatient, conversations])
+
+  const currentState = useMemo(() => computeCurrentState(patientEvents), [patientEvents])
 
   return (
     <div className="max-w-4xl mx-auto space-y-6" aria-label="Homologação Maestro">
@@ -167,11 +225,52 @@ export default function Homologacao() {
 
       <Card>
         <CardHeader>
+          <CardTitle className="text-base">Paciente fictício</CardTitle>
+        </CardHeader>
+        <CardContent className="space-y-4">
+          <div
+            className="flex flex-wrap items-center gap-2"
+            role="group"
+            aria-label="Seleção de paciente fictício"
+          >
+            {PATIENTS.map((pk) => (
+              <Button
+                key={pk}
+                variant={selectedPatient === pk ? 'default' : 'outline'}
+                onClick={() => setSelectedPatient(pk)}
+                aria-pressed={selectedPatient === pk}
+              >
+                <UserIcon className="w-4 h-4 mr-2" aria-hidden="true" />
+                Paciente {pk}
+              </Button>
+            ))}
+            <Button
+              variant="outline"
+              onClick={() => handleNewConversation(selectedPatient)}
+              aria-label={`Abrir nova conversa para o paciente ${selectedPatient}`}
+            >
+              <MessageSquarePlus className="w-4 h-4 mr-2" aria-hidden="true" />
+              Nova conversa
+            </Button>
+          </div>
+          <div className="rounded-lg bg-muted/60 p-3 space-y-1">
+            <Label className="text-xs text-muted-foreground">
+              Conversa atual — Paciente {selectedPatient}
+            </Label>
+            <p className="text-sm font-mono break-all" aria-live="polite">
+              {conversations[selectedPatient] || '(nova — gerada no próximo envio)'}
+            </p>
+          </div>
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader>
           <CardTitle className="text-base">Nova mensagem fictícia</CardTitle>
         </CardHeader>
         <CardContent className="space-y-4">
           <div className="space-y-2">
-            <Label htmlFor="maestro-message">Mensagem fictícia</Label>
+            <Label htmlFor="maestro-message">Mensagem fictícia — Paciente {selectedPatient}</Label>
             <Textarea
               id="maestro-message"
               value={message}
@@ -202,16 +301,56 @@ export default function Homologacao() {
             </Button>
           </div>
           <p className="text-xs text-muted-foreground">
-            O botão "Enviar ao Maestro" dispara um POST autenticado para o webhook externo. "Testar
-            callback" valida localmente a recepção assíncrona — nada é enviado ao Maestro. Segredos
-            não são exibidos nesta tela.
+            O botão "Enviar ao Maestro" dispara um POST autenticado ao webhook externo e continua a
+            conversa atual do paciente {selectedPatient}. "Testar callback" valida localmente a
+            recepção assíncrona — nada é enviado ao Maestro. Segredos não são exibidos nesta tela.
           </p>
         </CardContent>
       </Card>
 
       <Card>
         <CardHeader>
-          <CardTitle className="text-base">Histórico dos testes</CardTitle>
+          <CardTitle className="text-base flex items-center gap-2">
+            <Stethoscope className="w-4 h-4" aria-hidden="true" />
+            Estado atual da conversa — Paciente {selectedPatient}
+          </CardTitle>
+        </CardHeader>
+        <CardContent>
+          <dl className="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-2 text-sm">
+            <div>
+              <dt className="text-xs text-muted-foreground">Etapa do atendimento</dt>
+              <dd className="font-medium">{formatStateValue(currentState?.stage)}</dd>
+            </div>
+            <div>
+              <dt className="text-xs text-muted-foreground">Modalidade</dt>
+              <dd className="font-medium">{formatStateValue(currentState?.modality)}</dd>
+            </div>
+            <div>
+              <dt className="text-xs text-muted-foreground">Data proposta</dt>
+              <dd className="font-medium">{formatStateValue(currentState?.proposed_date)}</dd>
+            </div>
+            <div>
+              <dt className="text-xs text-muted-foreground">Horário proposto</dt>
+              <dd className="font-medium">{formatStateValue(currentState?.proposed_time)}</dd>
+            </div>
+            <div>
+              <dt className="text-xs text-muted-foreground">Nome do paciente</dt>
+              <dd className="font-medium">{formatStateValue(currentState?.name)}</dd>
+            </div>
+            <div>
+              <dt className="text-xs text-muted-foreground">Atualizado em</dt>
+              <dd className="font-medium">{formatTimestamp(currentState?.updated_at)}</dd>
+            </div>
+          </dl>
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader>
+          <CardTitle className="text-base">
+            Histórico — Paciente {selectedPatient}{' '}
+            {conversationTitle(conversations[selectedPatient])}
+          </CardTitle>
         </CardHeader>
         <CardContent>
           {loading ? (
@@ -220,15 +359,15 @@ export default function Homologacao() {
               <Skeleton className="h-16 w-full" />
               <Skeleton className="h-16 w-full" />
             </div>
-          ) : recent.length === 0 ? (
+          ) : patientEvents.length === 0 ? (
             <div className="flex flex-col items-center justify-center py-10 text-center gap-2 text-muted-foreground">
               <ServerCrash className="w-8 h-8 opacity-40" />
-              <p className="text-sm">Nenhum teste registrado ainda.</p>
+              <p className="text-sm">Nenhuma mensagem do paciente {selectedPatient} ainda.</p>
             </div>
           ) : (
             <ScrollArea className="max-h-[480px] pr-3">
               <ul className="space-y-3">
-                {recent.map((ev) => (
+                {patientEvents.map((ev) => (
                   <li key={ev.id}>
                     <div className="border border-border rounded-xl p-4 space-y-2 bg-white/60">
                       <div className="flex items-start justify-between gap-3">
@@ -272,6 +411,37 @@ export default function Homologacao() {
           )}
         </CardContent>
       </Card>
+
+      {otherConversations.length > 0 && (
+        <Card>
+          <CardHeader>
+            <CardTitle className="text-base">
+              Outras conversas — Paciente {selectedPatient}
+            </CardTitle>
+          </CardHeader>
+          <CardContent>
+            <div className="flex flex-wrap gap-2">
+              {otherConversations.map((ev) => (
+                <Button
+                  key={ev.id}
+                  variant="outline"
+                  size="sm"
+                  onClick={() =>
+                    setConversations((prev) => ({
+                      ...prev,
+                      [selectedPatient]: ev.conversation_id,
+                    }))
+                  }
+                  aria-label={`Retomar conversa ${ev.conversation_id}`}
+                >
+                  <RefreshCw className="w-3 h-3 mr-1" aria-hidden="true" />
+                  {ev.conversation_id.slice(0, 24)}…
+                </Button>
+              ))}
+            </div>
+          </CardContent>
+        </Card>
+      )}
     </div>
   )
 }

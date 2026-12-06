@@ -1,6 +1,7 @@
 /// <reference path="../pb_data/types.d.ts" />
 /**
  * Integração com o "Maestro" (sistema externo de agendamentos) — homologação.
+ * v0.0.13: continuidade de conversa e isolamento entre pacientes.
  *
  * Rotas:
  *   POST /backend/v1/maestro/send     → cria registro pending em maestro_events,
@@ -9,6 +10,12 @@
  *                                       {request_id, conversation_id, patient,
  *                                        message{text,received_at}, conversation_state}
  *                                       e atualiza o status.
+ *                                       v0.0.13: o corpo pode trazer patient_key e
+ *                                       conversation_id. O conversation_id é gerado
+ *                                       uma única vez por conversa e REUTILIZADO em
+ *                                       todas as mensagens seguintes do mesmo paciente;
+ *                                       o conversation_state gravado pela última
+ *                                       resposta do Maestro é recuperado e reenviado.
  *   POST /backend/v1/maestro/callback → recebe a resposta assíncrona do Maestro
  *                                       {request_id, conversation_id, status, reply,
  *                                        conversation_state, actions, needs_human}.
@@ -16,14 +23,19 @@
  *                                       responde 200. 401 sem segredo, 400 payload
  *                                       inválido, 404 request_id desconhecido, 409
  *                                       duplicado/conversation_id divergente.
+ *                                       v0.0.13: persiste conversation_state no
+ *                                       registro (coluna própria) e atualiza o estado
+ *                                       da conversa de forma CONDICIONAL (transação
+ *                                       com revalidação do último evento — uma
+ *                                       resposta atrasada ou concorrente não sobrescreve
+ *                                       um estado mais recente da mesma conversa).
  *   GET  /backend/v1/maestro/ping     → teste MANUAL do callback (não é cron/job
  *                                       agendado; só roda ao clicar no botão da UI).
  *
  * Segredos (NUNCA em payload, resposta, log ou código):
  *   DRCLINIC_WEBHOOK_URL     — URL do webhook do Maestro (já cadastrado)
  *   DRCLINIC_WEBHOOK_SECRET  — valor do header X-Webhook-Secret (já cadastrado)
- *   DRCLINIC_CALLBACK_SECRET — validado no callback (cadastrar no painel; enquanto
- *                              ausente, callback responde 500 "server misconfigured")
+ *   DRCLINIC_CALLBACK_SECRET — validado no callback (cadastrado no painel)
  *
  * Importante: cada handler roda em uma VM JSVM isolada — nenhuma função/variável
  * de nível superior é compartilhada; toda a lógica fica inline em cada handler.
@@ -43,6 +55,16 @@ routerAdd('POST', '/backend/v1/maestro/send', (e) => {
   }
   if (message.length > 2000) {
     throw new BadRequestError('Mensagem excede 2000 caracteres')
+  }
+
+  // v0.0.13 — paciente fictício (A/B) e conversa selecionada na tela.
+  const patientKey = String(body.patient_key || '').trim()
+  if (patientKey !== 'A' && patientKey !== 'B') {
+    throw new BadRequestError('Campo "patient_key" inválido — use "A" ou "B" (pacientes fictícios)')
+  }
+  const requestedConversationId = String(body.conversation_id || '').trim()
+  if (requestedConversationId.length > 200) {
+    throw new BadRequestError('conversation_id excede 200 caracteres')
   }
 
   // Segredos lidos inline — fallback $secrets.get → $os.getenv.
@@ -85,23 +107,92 @@ routerAdd('POST', '/backend/v1/maestro/send', (e) => {
     accountId = member.getString('account_id')
   } catch (_) {}
 
-  const requestId =
-    'req_' + auth.id.slice(0, 8) + '_' + Date.now() + '_' + Math.floor(Math.random() * 100000)
-  // conversation_id sintético de homologação — nenhum paciente/conversa real.
-  const conversationId = 'homolog_' + requestId
+  // Patient fictício por chave — nenhum dado real.
+  let patientName = 'Paciente Fictício Homologação'
+  let patientPhone = '+5511900000000'
+  if (patientKey === 'B') {
+    patientName = 'Paciente Fictício Homologação B'
+    patientPhone = '+5511900000001'
+  }
 
-  // Registra como pending ANTES do envio (índice único em request_id).
-  const col = $app.findCollectionByNameOrId('maestro_events')
-  const rec = new Record(col)
-  rec.set('user_id', auth.id)
-  if (accountId !== '') rec.set('account_id', accountId)
-  rec.set('request_id', requestId)
-  rec.set('conversation_id', conversationId)
-  rec.set('message', message)
-  rec.set('status', 'pending')
-  $app.save(rec)
+  // ── Transação: gera/recupera conversation_id e lê o último estado da conversa
+  // de forma atômica (duas mensagens simultâneas não corrompem o histórico).
+  let requestId = ''
+  let conversationId = ''
+  let conversationState = null
+  let sentAt = ''
 
-  const receivedAt = new Date().toISOString()
+  $app.runInTransaction((txApp) => {
+    // (1) conversation_id: se a tela mandou um, valida que pertence ao MESMO
+    // usuário e paciente (isolamento); se não, gera um novo.
+    if (requestedConversationId !== '') {
+      let last
+      try {
+        last = txApp.findFirstRecordByFilter(
+          'maestro_events',
+          'conversation_id = {:cid} && user_id = {:uid} && patient_key = {:pk}',
+          { cid: requestedConversationId, uid: auth.id, pk: patientKey },
+        )
+        conversationId = last.getString('conversation_id')
+      } catch (_) {
+        throw new BadRequestError('conversation_id desconhecido para este paciente/usuário')
+      }
+    } else {
+      requestId =
+        'req_' + auth.id.slice(0, 8) + '_' + Date.now() + '_' + Math.floor(Math.random() * 100000)
+      conversationId = 'conv_' + patientKey.toLowerCase() + '_' + requestId
+    }
+
+    // (2) último estado da conversa (recuperado do registro mais recente que a
+    // tenha — gravado pelo callback). Ordena por created DESC, empate → id DESC.
+    try {
+      const rows = txApp.findRecordsByFilter(
+        'maestro_events',
+        'conversation_id = {:cid} && user_id = {:uid} && patient_key = {:pk}',
+        '-created,id',
+        1,
+        0,
+        { cid: conversationId, uid: auth.id, pk: patientKey },
+      )
+      if (rows.length > 0) {
+        const rawState = rows[0].getString('conversation_state')
+        if (rawState !== '') {
+          const parsed = JSON.parse(rawState)
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            conversationState = parsed
+          }
+        }
+      }
+    } catch (_) {
+      // Primeira mensagem da conversa — sem estado anterior.
+      conversationState = null
+    }
+
+    // (3) request_id sempre NOVO para cada mensagem (nunca reutilizado).
+    if (requestId === '') {
+      requestId =
+        'req_' + auth.id.slice(0, 8) + '_' + Date.now() + '_' + Math.floor(Math.random() * 100000)
+    }
+    if (requestId === conversationId || requestId.length === 0) {
+      throw new BadRequestError('Falha ao gerar request_id único')
+    }
+
+    // (4) registra pending dentro da transação (índice único em request_id,
+    // garante unicidade mesmo com envios simultâneos).
+    const col = txApp.findCollectionByNameOrId('maestro_events')
+    const rec = new Record(col)
+    rec.set('user_id', auth.id)
+    if (accountId !== '') rec.set('account_id', accountId)
+    rec.set('request_id', requestId)
+    rec.set('conversation_id', conversationId)
+    rec.set('patient_key', patientKey)
+    rec.set('message', message)
+    rec.set('status', 'pending')
+    txApp.save(rec)
+    sentAt = new Date().toISOString()
+  })
+
+  const receivedAt = sentAt !== '' ? sentAt : new Date().toISOString()
 
   // POST autenticado ao webhook do Maestro. Contrato: dados FICTÍCIOS apenas.
   // O header X-Webhook-Secret NUNCA aparece no payload, resposta ou log; a URL
@@ -119,56 +210,80 @@ routerAdd('POST', '/backend/v1/maestro/send', (e) => {
         request_id: requestId,
         conversation_id: conversationId,
         patient: {
-          name: 'Paciente Fictício Homologação',
-          phone: '+5511900000000',
+          name: patientName,
+          phone: patientPhone,
           is_fictitious: true,
         },
         message: {
           text: message,
           received_at: receivedAt,
         },
-        conversation_state: {
-          stage: 'novo_contato',
-          modality: 'consulta',
-          proposed_slot: null,
-        },
+        // Estado da conversa: o último devolvido pelo Maestro nesta conversa,
+        // ou um estado inicial quando é a primeira mensagem.
+        conversation_state:
+          conversationState !== null
+            ? conversationState
+            : {
+                stage: 'novo_contato',
+                modality: 'consulta',
+                proposed_slot: null,
+              },
       }),
       timeout: 15,
     })
   } catch (err) {
-    rec.set('status', 'error')
-    rec.set('error', String(err).slice(0, 1000))
-    $app.save(rec)
+    let rec = null
+    try {
+      rec = $app.findFirstRecordByFilter('maestro_events', 'request_id = {:rid}', {
+        rid: requestId,
+      })
+      rec.set('status', 'error')
+      rec.set('error', String(err).slice(0, 1000))
+      $app.save(rec)
+    } catch (_) {
+      rec = null
+    }
     console.error('[maestro/send] falha na chamada HTTP', JSON.stringify({ request_id: requestId }))
     return e.json(502, { error: 'webhook unreachable', request_id: requestId, status: 'error' })
   }
 
   // 2xx = o Maestro aceitou → aguardando resposta assíncrona (processing).
   const accepted = res.statusCode >= 200 && res.statusCode <= 299
-  rec.set('status', accepted ? 'processing' : 'error')
-  rec.set('response_status', res.statusCode)
-  if (!accepted) {
-    let errBody = ''
-    try {
-      errBody = res.body ? new TextDecoder().decode(res.body) : ''
-    } catch (_) {}
-    rec.set('error', ('HTTP ' + res.statusCode + ': ' + errBody).slice(0, 1000))
+  let rec = null
+  try {
+    rec = $app.findFirstRecordByFilter('maestro_events', 'request_id = {:rid}', { rid: requestId })
+  } catch (_) {
+    rec = null
   }
-  $app.save(rec)
+  if (rec !== null) {
+    rec.set('status', accepted ? 'processing' : 'error')
+    rec.set('response_status', res.statusCode)
+    if (!accepted) {
+      let errBody = ''
+      try {
+        errBody = res.body ? new TextDecoder().decode(res.body) : ''
+      } catch (_) {}
+      rec.set('error', ('HTTP ' + res.statusCode + ': ' + errBody).slice(0, 1000))
+    }
+    $app.save(rec)
+  }
 
   console.log(
     '[maestro/send] enviada',
     JSON.stringify({
       request_id: requestId,
       conversation_id: conversationId,
+      patient_key: patientKey,
       http_status: res.statusCode,
+      has_state: conversationState !== null,
     }),
   )
 
   return e.json(200, {
-    id: rec.id,
+    id: rec !== null ? rec.id : '',
     request_id: requestId,
     conversation_id: conversationId,
+    patient_key: patientKey,
     status: accepted ? 'processing' : 'error',
     webhook_http_status: res.statusCode,
   })
@@ -288,16 +403,6 @@ routerAdd('POST', '/backend/v1/maestro/callback', (e) => {
     return e.json(409, { error: 'conversation_id mismatch' })
   }
 
-  // Recusa duplicados: qualquer estado terminal já gravado.
-  const currentStatus = rec.getString('status')
-  if (currentStatus === 'completed' || currentStatus === 'error') {
-    console.log(
-      '[maestro/callback] resposta duplicada recusada',
-      JSON.stringify({ request_id: requestId }),
-    )
-    return e.json(409, { error: 'duplicate response for request_id' })
-  }
-
   // Conteúdo gravado: campos validados, serializados (máx. 4000 chars).
   const stored = {
     status: finalStatus,
@@ -310,14 +415,71 @@ routerAdd('POST', '/backend/v1/maestro/callback', (e) => {
   const errorText =
     finalStatus === 'error' ? String(payload.reply || 'Maestro retornou erro').slice(0, 1000) : ''
 
-  rec.set('status', finalStatus)
-  rec.set('response_body', responseBody)
-  rec.set('response_status', 200)
-  rec.set('error', errorText)
+  // v0.0.13 — atualização CONDICIONAL dentro de transação: o estado da conversa
+  // só é atualizado se NENHUM evento mais recente da mesma conversa já gravou um
+  // estado (uma resposta atrasada/concorrente não sobrescreve o estado atual).
+  let stateSaved = false
   try {
-    $app.save(rec)
+    $app.runInTransaction((txApp) => {
+      let fresh = null
+      try {
+        fresh = txApp.findRecordById('maestro_events', rec.id)
+      } catch (_) {
+        fresh = null
+      }
+      if (fresh === null) {
+        throw new Error('registro desapareceu durante o callback')
+      }
+
+      // Revalida duplicado sob transação (proteção contra respostas concorrentes).
+      const freshStatus = fresh.getString('status')
+      if (freshStatus === 'completed' || freshStatus === 'error') {
+        throw new BadRequestError('duplicate response for request_id')
+      }
+
+      if (finalStatus === 'completed' && stored.conversation_state !== null) {
+        const stateJson = JSON.stringify(stored.conversation_state)
+        // É este o evento mais recente da conversa? (por created; empate → id)
+        let latest = null
+        try {
+          const latestRows = txApp.findRecordsByFilter(
+            'maestro_events',
+            'conversation_id = {:cid}',
+            '-created,id',
+            1,
+            0,
+            { cid: conversationId },
+          )
+          latest = latestRows.length > 0 ? latestRows[0] : null
+        } catch (_) {
+          latest = null
+        }
+        if (latest === null || latest.id === fresh.id) {
+          fresh.set('conversation_state', stateJson.slice(0, 4000))
+          stateSaved = true
+        } else {
+          console.log(
+            '[maestro/callback] estado ignorado: existe evento mais recente na conversa',
+            JSON.stringify({ request_id: requestId, conversation_id: conversationId }),
+          )
+        }
+      }
+
+      fresh.set('status', finalStatus)
+      fresh.set('response_body', responseBody)
+      fresh.set('response_status', 200)
+      fresh.set('error', errorText)
+      txApp.save(fresh)
+    })
   } catch (err) {
-    console.error('[maestro/callback] falha ao gravar', JSON.stringify({ request_id: requestId }))
+    console.error(
+      '[maestro/callback] falha ao gravar',
+      JSON.stringify({ request_id: requestId, err: String(err).slice(0, 200) }),
+    )
+    // Duplicado detectado dentro da transação.
+    if (String(err).indexOf('duplicate response') !== -1) {
+      return e.json(409, { error: 'duplicate response for request_id' })
+    }
     return e.json(500, { error: 'persist failed' })
   }
 
@@ -342,7 +504,12 @@ routerAdd('POST', '/backend/v1/maestro/callback', (e) => {
 
   console.log(
     '[maestro/callback] resposta gravada e confirmada',
-    JSON.stringify({ request_id: requestId, conversation_id: conversationId, status: finalStatus }),
+    JSON.stringify({
+      request_id: requestId,
+      conversation_id: conversationId,
+      status: finalStatus,
+      state_saved: stateSaved,
+    }),
   )
   return e.json(200, { received: true, request_id: requestId, status: finalStatus })
 })
@@ -372,7 +539,7 @@ routerAdd('GET', '/backend/v1/maestro/ping', (e) => {
 
   const col = $app.findCollectionByNameOrId('maestro_events')
   const requestId = 'ping_' + auth.id.slice(0, 8) + '_' + Date.now()
-  const conversationId = 'homolog_' + requestId
+  const conversationId = 'pingconv_' + requestId
   const rec = new Record(col)
   rec.set('user_id', auth.id)
   rec.set('request_id', requestId)
