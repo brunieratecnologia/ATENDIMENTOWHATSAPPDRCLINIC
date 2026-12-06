@@ -57,6 +57,13 @@
  * de nível superior é compartilhada; toda a lógica fica inline em cada handler.
  */
 
+// v0.0.15: CORREÇÃO da extração do nome. Na v0.0.14 o trecho do nome era um
+// GRUPO NÃO CAPTURADOR ("(?:...)"), e todas as alternativas dos padrões também
+// eram — o regex compilado não tinha nenhum grupo de captura, m[1] era sempre
+// undefined e NADA era extraído (evidência: todos os registros com
+// patient_name vazio e log has_name:false). Agora o trecho do nome é um grupo
+// CAPTURADOR — o grupo 1 de cada padrão é o nome em si. Limite: ~30 chars.
+
 // POST /backend/v1/maestro/send — envia mensagem fictícia ao webhook do Maestro.
 routerAdd('POST', '/backend/v1/maestro/send', (e) => {
   const auth = e.auth
@@ -134,7 +141,9 @@ routerAdd('POST', '/backend/v1/maestro/send', (e) => {
   // não compartilha funções de nível superior entre handlers). Tolerante a
   // acentos, pontuação final e maiúsculas. Só casa a APRESENTAÇÃO do nome —
   // "confirme meu nome" ou "atualize meu cadastro" não extraem nada.
-  const NAME_WORD = "[A-Za-zÀ-ÖØ-öø-ÿ]{2,}(?:['’ ][A-Za-zÀ-ÖØ-öø-ÿ]{2,})*"
+  // Grupo CAPTURADOR (grupo 1 = o nome). Cada alternativa dos prefixos também é
+  // não capturadora — só o trecho do nome captura. Limite prático: ~30 chars.
+  const NAME_WORD = "([A-Za-zÀ-ÖØ-öø-ÿ]{2,}(?:['’ ][A-Za-zÀ-ÖØ-öø-ÿ]{2,}){0,4})"
   const NAME_PATTERNS = [
     new RegExp('meu nome (?:e|é|eh)\\s+' + NAME_WORD, 'i'),
     new RegExp('(?:^|\\s)(?:sou o|sou a|aqui (?:e|é) o|aqui (?:e|é) a)\\s+' + NAME_WORD, 'i'),
@@ -147,8 +156,12 @@ routerAdd('POST', '/backend/v1/maestro/send', (e) => {
     for (let p = 0; p < NAME_PATTERNS.length; p++) {
       const m = text.match(NAME_PATTERNS[p])
       if (m && m[1]) {
-        const name = m[1].trim().replace(/[.,!?;:]+$/, '')
-        if (name.length >= 2 && name.length <= 100) return name
+        const name = m[1]
+          .trim()
+          .replace(/[.,!?;:]+$/, '')
+          .slice(0, 30)
+          .trim()
+        if (name.length >= 2 && name.length <= 30) return name
       }
     }
     return ''

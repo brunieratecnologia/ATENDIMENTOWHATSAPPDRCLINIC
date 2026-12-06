@@ -5,18 +5,15 @@ import {
   MessageSquarePlus,
   RefreshCw,
   Send,
-  ServerCrash,
   Stethoscope,
   TestTube2,
   User as UserIcon,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
-import { Badge } from '@/components/ui/badge'
-import { Skeleton } from '@/components/ui/skeleton'
 import { Textarea } from '@/components/ui/textarea'
 import { Label } from '@/components/ui/label'
-import { ScrollArea } from '@/components/ui/scroll-area'
+import { HistoryCard, formatTimestamp } from '@/components/homologacao/HistoryCard'
 import { useAuth } from '@/hooks/use-auth'
 import { useRealtime } from '@/hooks/use-realtime'
 import {
@@ -31,33 +28,10 @@ import {
   conversationTitle,
   deriveDiagnostics,
   formatStateValue,
-  parseReply,
 } from '@/lib/maestro-state'
-
-const STATUS_META: Record<
-  MaestroEvent['status'],
-  { label: string; variant: 'secondary' | 'outline' | 'default' | 'destructive' }
-> = {
-  pending: { label: 'Pendente', variant: 'secondary' },
-  processing: { label: 'Processando', variant: 'outline' },
-  completed: { label: 'Concluída', variant: 'default' },
-  error: { label: 'Erro', variant: 'destructive' },
-}
 
 const PATIENTS = ['A', 'B'] as const
 type PatientKey = (typeof PATIENTS)[number]
-
-function StatusBadge({ status }: { status: MaestroEvent['status'] }) {
-  const meta = STATUS_META[status] || { label: status, variant: 'outline' as const }
-  return <Badge variant={meta.variant}>{meta.label}</Badge>
-}
-
-function formatTimestamp(value?: string) {
-  if (!value) return '—'
-  const date = new Date(value)
-  if (Number.isNaN(date.getTime())) return '—'
-  return date.toLocaleString('pt-BR', { dateStyle: 'short', timeStyle: 'medium' })
-}
 
 export default function Homologacao() {
   const { user } = useAuth()
@@ -197,7 +171,8 @@ export default function Homologacao() {
     }
   }
 
-  // Mensagens do paciente selecionado, da conversa atual (mais antiga primeiro).
+  // v0.0.15 — Mensagens do paciente selecionado, da conversa atual, ordenadas da
+  // MAIS RECENTE para a mais antiga (a última enviada e a sua resposta no topo).
   const patientEvents = useMemo(
     () =>
       events
@@ -207,7 +182,12 @@ export default function Homologacao() {
           return conv ? ev.conversation_id === conv : true
         })
         .slice()
-        .reverse(),
+        .sort((a, b) => {
+          const ta = new Date(a.created).getTime()
+          const tb = new Date(b.created).getTime()
+          if (tb !== ta) return tb - ta
+          return (b.id || '').localeCompare(a.id || '')
+        }),
     [events, selectedPatient, conversations],
   )
 
@@ -234,7 +214,8 @@ export default function Homologacao() {
     <div className="max-w-4xl mx-auto space-y-6" aria-label="Homologação Maestro">
       <div>
         <h1 className="font-serif text-2xl font-bold text-primary tracking-tight">
-          Homologação — Maestro
+          Homologação — Maestro{' '}
+          <span className="text-sm font-normal text-muted-foreground">v0.0.15</span>
         </h1>
         <p className="text-sm text-muted-foreground mt-1">
           Ambiente de testes da integração com o sistema de agendamentos. Use apenas mensagens
@@ -378,62 +359,12 @@ export default function Homologacao() {
           </CardTitle>
         </CardHeader>
         <CardContent>
-          {loading ? (
-            <div className="space-y-3">
-              <Skeleton className="h-16 w-full" />
-              <Skeleton className="h-16 w-full" />
-              <Skeleton className="h-16 w-full" />
-            </div>
-          ) : patientEvents.length === 0 ? (
-            <div className="flex flex-col items-center justify-center py-10 text-center gap-2 text-muted-foreground">
-              <ServerCrash className="w-8 h-8 opacity-40" />
-              <p className="text-sm">Nenhuma mensagem do paciente {selectedPatient} ainda.</p>
-            </div>
-          ) : (
-            <ScrollArea className="max-h-[480px] pr-3">
-              <ul className="space-y-3">
-                {patientEvents.map((ev) => (
-                  <li key={ev.id}>
-                    <div className="border border-border rounded-xl p-4 space-y-2 bg-white/60">
-                      <div className="flex items-start justify-between gap-3">
-                        <div className="space-y-1 min-w-0">
-                          <p className="text-sm font-medium text-primary break-words">
-                            {ev.message || '(sem mensagem)'}
-                          </p>
-                          <p className="text-xs text-muted-foreground font-mono break-all">
-                            request_id: {ev.request_id}
-                          </p>
-                        </div>
-                        <StatusBadge status={ev.status} />
-                      </div>
-                      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground">
-                        <span>{formatTimestamp(ev.created)}</span>
-                        {typeof ev.response_status === 'number' && ev.response_status > 0 && (
-                          <span>HTTP {ev.response_status}</span>
-                        )}
-                      </div>
-                      {ev.status === 'processing' && (
-                        <p className="flex items-center gap-2 text-xs text-muted-foreground">
-                          <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
-                          Aguardando a resposta do Maestro…
-                        </p>
-                      )}
-                      {ev.status === 'completed' && ev.response_body && (
-                        <div className="rounded-lg bg-muted/60 p-3 text-xs whitespace-pre-wrap break-words">
-                          {parseReply(ev.response_body)}
-                        </div>
-                      )}
-                      {ev.status === 'error' && ev.error && (
-                        <div className="rounded-lg bg-destructive/10 p-3 text-xs text-destructive whitespace-pre-wrap break-all">
-                          {ev.error}
-                        </div>
-                      )}
-                    </div>
-                  </li>
-                ))}
-              </ul>
-            </ScrollArea>
-          )}
+          <HistoryCard
+            events={patientEvents}
+            patient={selectedPatient}
+            loading={loading}
+            total={patientEvents.length}
+          />
         </CardContent>
       </Card>
 
