@@ -10,6 +10,9 @@ interface AuthContextType {
   ) => Promise<{ error: any; status?: number }>
   signIn: (email: string, password: string) => Promise<{ error: any }>
   signOut: () => void
+  requestPasswordReset: (email: string) => Promise<{ error: any }>
+  confirmPasswordReset: (token: string, password: string) => Promise<{ error: any }>
+  changePassword: (oldPassword: string, newPassword: string) => Promise<{ error: any }>
   loading: boolean
 }
 
@@ -67,8 +70,60 @@ export const AuthProvider = ({ children }: { children: ReactNode }) => {
     pb.authStore.clear()
   }
 
+  // Dispara o e-mail de redefinição de senha (fluxo nativo do PocketBase)
+  const requestPasswordReset = async (email: string) => {
+    try {
+      await pb.collection('users').requestPasswordReset(email)
+      return { error: null }
+    } catch (error) {
+      return { error }
+    }
+  }
+
+  // Conclui a redefinição com o token recebido no e-mail (link aponta para /redefinir-senha)
+  const confirmPasswordReset = async (token: string, password: string) => {
+    try {
+      await pb.collection('users').confirmPasswordReset(token, password, password)
+      return { error: null }
+    } catch (error) {
+      return { error }
+    }
+  }
+
+  // Troca de senha de usuário já autenticado — o PocketBase exige a senha atual.
+  // A sessão permanece válida, mas o authStore é renovado para não invalidar o token antigo.
+  const changePassword = async (oldPassword: string, newPassword: string) => {
+    try {
+      const record = pb.authStore.record
+      if (!record?.id) return { error: new Error('Sessão expirada. Faça login novamente.') }
+      await pb.collection('users').update(record.id, {
+        password: newPassword,
+        passwordConfirm: newPassword,
+        oldPassword,
+      })
+      await pb
+        .collection('users')
+        .authRefresh()
+        .catch(() => {})
+      return { error: null }
+    } catch (error) {
+      return { error }
+    }
+  }
+
   return (
-    <AuthContext.Provider value={{ user, signUp, signIn, signOut, loading }}>
+    <AuthContext.Provider
+      value={{
+        user,
+        signUp,
+        signIn,
+        signOut,
+        requestPasswordReset,
+        confirmPasswordReset,
+        changePassword,
+        loading,
+      }}
+    >
       {children}
     </AuthContext.Provider>
   )

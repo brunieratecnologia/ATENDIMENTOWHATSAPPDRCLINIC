@@ -1,6 +1,7 @@
 import React, { useState } from 'react'
 import { Outlet, Link, useLocation, useNavigate } from 'react-router-dom'
-import { MessageCircle, Search, Menu, X, LogOut } from 'lucide-react'
+import { MessageCircle, Search, Menu, X, LogOut, KeyRound } from 'lucide-react'
+import ChangePasswordDialog from '@/components/ChangePasswordDialog'
 import { cn } from '@/lib/utils'
 import { useAuth } from '@/hooks/use-auth'
 import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar'
@@ -30,6 +31,7 @@ export default function Layout() {
   const navigate = useNavigate()
   const { user, signOut } = useAuth()
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
+  const [changePwdOpen, setChangePwdOpen] = useState(false)
 
   const handleLogout = () => {
     signOut()
@@ -112,6 +114,14 @@ export default function Layout() {
                   </DropdownMenuLabel>
                   <DropdownMenuSeparator />
                   <DropdownMenuItem
+                    onClick={() => setChangePwdOpen(true)}
+                    className="cursor-pointer"
+                  >
+                    <KeyRound className="mr-2 h-4 w-4" />
+                    <span>Alterar senha</span>
+                  </DropdownMenuItem>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuItem
                     onClick={handleLogout}
                     className="text-destructive focus:bg-destructive focus:text-destructive-foreground cursor-pointer"
                   >
@@ -169,6 +179,8 @@ export default function Layout() {
       <div className="flex-1 pt-24 pb-8 px-4 sm:px-6 lg:px-8 max-w-7xl mx-auto w-full z-10">
         <Outlet />
       </div>
+
+      <ChangePasswordDialog open={changePwdOpen} onOpenChange={setChangePwdOpen} />
     </main>
   )
 }

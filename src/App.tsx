@@ -15,6 +15,7 @@ import Agentes from './pages/Agentes'
 import Tarefas from './pages/Tarefas'
 import Equipe from './pages/Equipe'
 import Homologacao from './pages/Homologacao'
+import RedefinirSenha from './pages/RedefinirSenha'
 import NotFound from './pages/NotFound'
 
 const ProtectedRoute = () => {
@@ -47,6 +48,9 @@ const App = () => (
                 <Route path="/homologacao" element={<Homologacao />} />
               </Route>
             </Route>
+
+            {/* Redefinição de senha (link do e-mail do PocketBase) */}
+            <Route path="/redefinir-senha" element={<RedefinirSenha />} />
 
             <Route path="*" element={<NotFound />} />
           </Routes>

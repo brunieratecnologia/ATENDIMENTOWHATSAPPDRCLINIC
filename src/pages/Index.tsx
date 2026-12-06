@@ -12,11 +12,20 @@ import {
   Building2,
   RefreshCcw,
 } from 'lucide-react'
+import { toast } from 'sonner'
 import { useToast } from '@/hooks/use-toast'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Progress } from '@/components/ui/progress'
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog'
 import { useAuth } from '@/hooks/use-auth'
 import { cn } from '@/lib/utils'
 import { useQrConnection } from '@/hooks/use-qr-connection'
@@ -116,7 +125,13 @@ export default function Index() {
   const [isLoginMode, setIsLoginMode] = useState(false)
   const [isLoading, setIsLoading] = useState(false)
   const [syncProgress, setSyncProgress] = useState(0)
+  const [forgotOpen, setForgotOpen] = useState(false)
+  const [forgotEmail, setForgotEmail] = useState('')
+  const [forgotLoading, setForgotLoading] = useState(false)
+  const [forgotSent, setForgotSent] = useState(false)
+  const [forgotError, setForgotError] = useState('')
   const [formData, setFormData] = useState({ name: '', email: '', password: '' })
+  const { requestPasswordReset } = useAuth()
 
   const glowRef = useRef<HTMLDivElement>(null)
   useEffect(() => {
@@ -140,6 +155,33 @@ export default function Index() {
   useEffect(() => {
     if (step === 2 && !qrCodeBase64 && !isGenerating && pollErrors === 0) generateQrCode()
   }, [step, qrCodeBase64, isGenerating, pollErrors, generateQrCode])
+
+  const handleForgotSubmit = async (e: React.FormEvent) => {
+    e.preventDefault()
+    const email = forgotEmail.trim()
+    if (!email) {
+      setForgotError('Informe o e-mail da sua conta')
+      return
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      setForgotError('E-mail inválido')
+      return
+    }
+    setForgotError('')
+    setForgotLoading(true)
+    try {
+      const { error } = await requestPasswordReset(email)
+      if (error) {
+        setForgotError(
+          'Não foi possível enviar o e-mail de redefinição. Verifique o e-mail informado e tente novamente.',
+        )
+        return
+      }
+      setForgotSent(true)
+    } finally {
+      setForgotLoading(false)
+    }
+  }
 
   const handleStep1Submit = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -398,6 +440,21 @@ export default function Index() {
                   </Button>
                 </form>
 
+                {isLoginMode && (
+                  <div className="text-center -mt-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setForgotEmail(formData.email)
+                        setForgotOpen(true)
+                      }}
+                      className="text-sm text-[#F5F1E8]/50 hover:text-[#F5F1E8]/80 transition-colors"
+                    >
+                      Esqueci minha senha
+                    </button>
+                  </div>
+                )}
+
                 <p className="text-center text-sm text-[#F5F1E8]/35">
                   {isLoginMode ? 'Não tem conta?' : 'Já tem conta?'}{' '}
                   <button
@@ -487,6 +544,71 @@ export default function Index() {
           </div>
         </div>
       </div>
+
+      {/* Esqueci minha senha — envia o e-mail de redefinição via PocketBase */}
+      <Dialog open={forgotOpen} onOpenChange={setForgotOpen}>
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>Esqueci minha senha</DialogTitle>
+            <DialogDescription>
+              Informe o e-mail da sua conta e enviaremos um link para você criar uma nova senha.
+            </DialogDescription>
+          </DialogHeader>
+
+          {forgotSent ? (
+            <div className="flex flex-col items-center gap-3 py-6 text-center">
+              <CheckCircle2 className="w-12 h-12 text-green-500" aria-hidden="true" />
+              <p className="font-medium">E-mail enviado!</p>
+              <p className="text-sm text-muted-foreground">
+                Se <span className="font-medium">{forgotEmail}</span> estiver cadastrado, você
+                receberá um link de redefinição em instantes. Não esqueça de verificar a caixa de
+                spam.
+              </p>
+              <Button variant="outline" onClick={() => setForgotOpen(false)}>
+                Fechar
+              </Button>
+            </div>
+          ) : (
+            <form onSubmit={handleForgotSubmit} noValidate className="flex flex-col gap-4">
+              <div className="flex flex-col gap-1.5">
+                <Label htmlFor="forgot-email">E-mail</Label>
+                <Input
+                  id="forgot-email"
+                  type="email"
+                  autoComplete="email"
+                  required
+                  aria-invalid={Boolean(forgotError) || undefined}
+                  value={forgotEmail}
+                  onChange={(e) => setForgotEmail(e.target.value)}
+                  placeholder="voce@consultorio.com.br"
+                  className={forgotError ? 'border-destructive' : undefined}
+                />
+                {forgotError && <p className="text-sm text-destructive">{forgotError}</p>}
+              </div>
+              <DialogFooter className="gap-2">
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={() => setForgotOpen(false)}
+                  disabled={forgotLoading}
+                >
+                  Cancelar
+                </Button>
+                <Button type="submit" disabled={forgotLoading}>
+                  {forgotLoading ? (
+                    <>
+                      <Loader2 className="mr-2 h-4 w-4 animate-spin" aria-hidden="true" />
+                      Enviando…
+                    </>
+                  ) : (
+                    'Enviar link de redefinição'
+                  )}
+                </Button>
+              </DialogFooter>
+            </form>
+          )}
+        </DialogContent>
+      </Dialog>
 
       <style>{`
         @keyframes fadeInUp {
