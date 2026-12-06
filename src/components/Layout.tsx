@@ -22,6 +22,7 @@ const NAV_LINKS = [
   { name: 'Agentes', path: '/agentes' },
   { name: 'Tarefas', path: '/tarefas' },
   { name: 'Equipe', path: '/equipe' },
+  { name: 'Homologação', path: '/homologacao' },
 ]
 
 export default function Layout() {

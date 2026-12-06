@@ -14,6 +14,7 @@ import CRM from './pages/CRM'
 import Agentes from './pages/Agentes'
 import Tarefas from './pages/Tarefas'
 import Equipe from './pages/Equipe'
+import Homologacao from './pages/Homologacao'
 import NotFound from './pages/NotFound'
 
 const ProtectedRoute = () => {
@@ -43,6 +44,7 @@ const App = () => (
                 <Route path="/agentes" element={<Agentes />} />
                 <Route path="/tarefas" element={<Tarefas />} />
                 <Route path="/equipe" element={<Equipe />} />
+                <Route path="/homologacao" element={<Homologacao />} />
               </Route>
             </Route>
 
