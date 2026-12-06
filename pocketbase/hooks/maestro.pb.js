@@ -176,10 +176,12 @@ routerAdd('POST', '/backend/v1/maestro/callback', (e) => {
     return e.json(401, { error: 'unauthorized' })
   }
 
+  // Lê o corpo UMA única vez (stream não pode ser relido).
+  let rawBody = ''
   let payload = null
   try {
-    const raw = readerToString(e.request.body)
-    payload = JSON.parse(raw)
+    rawBody = readerToString(e.request.body)
+    payload = JSON.parse(rawBody)
   } catch (_) {
     payload = null
   }
@@ -230,11 +232,7 @@ routerAdd('POST', '/backend/v1/maestro/callback', (e) => {
   }
 
   // Grava a resposta recebida (corpo bruto truncado a 4000 chars).
-  let responseBody = ''
-  try {
-    const raw = readerToString(e.request.body)
-    responseBody = String(raw || '').slice(0, 4000)
-  } catch (_) {}
+  const responseBody = String(rawBody || '').slice(0, 4000)
 
   rec.set('status', 'completed')
   rec.set('response_body', responseBody)
