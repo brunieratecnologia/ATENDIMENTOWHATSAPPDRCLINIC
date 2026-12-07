@@ -16,6 +16,17 @@
  * v0.0.16: homologação restrita à conta de teste da Meta. Somente eventos
  * vindos da WABA/phone_number_id abaixo são registrados; qualquer outro é
  * respondido com 200 e ignorado (sem persistir), para a Meta não reenviar.
+ *
+ * v0.0.18: correção da persistência do receipt.
+ *   - Causa do bug: dentro do callback de rota da JSVM o banco é acessado via
+ *     $app (não existe variável "app" nesse escopo) → "ReferenceError: app is
+ *     not defined" e o hook respondia 200 sem gravar.
+ *   - Nova semântica de resposta: 200 somente APÓS confirmar a persistência
+ *     (ou deduplicar) do evento armazenável; 500 em caso de falha de
+ *     persistência, para a Meta reenviar a entrega. Eventos fora do escopo
+ *     autorizado continuam recebendo 200 sem gravar.
+ *   - Deduplicação por wamid: índice UNIQUE (migração 0065) + checagem prévia;
+ *     wamid repetido → 200 sem gravar novamente.
  */
 
 // GET — handshake de verificação da Meta.
@@ -210,12 +221,46 @@ routerAdd('POST', '/backend/v1/meta/webhook', (e) => {
 
   // 5) Registro mínimo de recebimento: somente metadados (wamid, tipo, status, contagens).
   // NENHUM conteúdo de mensagem é gravado (processamento real virá em etapa futura).
+  //
+  // CORREÇÃO v0.0.18: o bug "ReferenceError: app is not defined" vinha daqui —
+  // o callback usava `app` (inexistente no escopo do callback da JSVM); a
+  // referência correta do banco é `$app`. Toda a lógica permanece inline
+  // (regra do projeto: callbacks da JSVM não acessam símbolos de nível superior).
+  //
+  // Semântica de resposta (v0.0.18):
+  //   - 200 só depois de GRAVAR o evento (ou confirmar duplicado por wamid);
+  //   - 500 em qualquer falha de persistência → a Meta reenvia a entrega;
+  //   - eventos fora do escopo autorizado: 200 sem gravar (bloco 4b acima).
+  const eventType = statuses > 0 ? 'status' : messages > 0 ? 'message' : 'other'
+
+  // 5a) Deduplicação por wamid: checagem prévia antes de gravar. Reenvio da
+  // mesma mensagem → 200 sem criar segundo registro (o índice UNIQUE da
+  // migração 0065 protege contra corrida entre checagem e gravação).
+  if (firstWamid !== '') {
+    try {
+      const dup = $app.findFirstRecordByFilter(
+        'meta_webhook_events',
+        "wamid = '" + firstWamid.replace(/'/g, "''") + "'",
+      )
+      if (dup && dup.id) {
+        console.log(
+          '[meta/webhook][POST] wamid duplicado, 200 sem gravar novamente',
+          JSON.stringify({ wamid: firstWamid, event_type: eventType }),
+        )
+        return e.json(200, { received: true, duplicate: true })
+      }
+    } catch (_) {
+      // "sql: no rows" = não é duplicado; segue para gravar. Outros erros são
+      // tolerados aqui — o índice UNIQUE protege a gravação abaixo.
+    }
+  }
+
   try {
-    const events = app.findCollectionByNameOrId('meta_webhook_events')
+    const events = $app.findCollectionByNameOrId('meta_webhook_events')
     const rec = new Record(events)
     rec.set('object', object)
     rec.set('field', field)
-    rec.set('event_type', statuses > 0 ? 'status' : messages > 0 ? 'message' : 'other')
+    rec.set('event_type', eventType)
     rec.set('wamid', firstWamid)
     rec.set('message_type', firstType)
     rec.set('delivery_status', firstStatus)
@@ -224,29 +269,29 @@ routerAdd('POST', '/backend/v1/meta/webhook', (e) => {
     rec.set('messages_count', messages)
     rec.set('statuses_count', statuses)
     rec.set('accepted', true)
-    app.save(rec)
-  } catch (err) {
-    // Recebimento válido não deve falhar por erro de persistência (a Meta reenviaria).
-    console.error(
-      '[meta/webhook][POST] falha ao registrar receipt',
-      JSON.stringify({ err: String(err) }),
+    $app.save(rec)
+
+    // Persistência CONFIRMADA — só agora responde 200.
+    console.log(
+      '[meta/webhook][POST] aceito e gravado',
+      JSON.stringify({
+        object: object,
+        field: field,
+        event_type: eventType,
+        wamid: firstWamid,
+        type: firstType,
+        status: firstStatus,
+        messages: messages,
+        statuses: statuses,
+      }),
     )
+    return e.json(200, { received: true, stored: true })
+  } catch (err) {
+    // Falha de persistência → 500 para a Meta reenviar (sem logar conteúdo).
+    console.error(
+      '[meta/webhook][POST] falha ao registrar receipt (500)',
+      JSON.stringify({ err: String(err), event_type: eventType, wamid_present: firstWamid !== '' }),
+    )
+    return e.json(500, { error: 'persistence failed' })
   }
-
-  console.log(
-    '[meta/webhook][POST] aceito',
-    JSON.stringify({
-      object: object,
-      field: field,
-      event_type: statuses > 0 ? 'status' : messages > 0 ? 'message' : 'other',
-      wamid: firstWamid,
-      type: firstType,
-      status: firstStatus,
-      messages: messages,
-      statuses: statuses,
-    }),
-  )
-
-  // A Cloud API exige 200 para considerar o evento entregue.
-  return e.json(200, { received: true })
 })
