@@ -16,6 +16,9 @@ import Tarefas from './pages/Tarefas'
 import Equipe from './pages/Equipe'
 import Homologacao from './pages/Homologacao'
 import RedefinirSenha from './pages/RedefinirSenha'
+import Privacidade from './pages/Privacidade'
+import TermosDeUso from './pages/TermosDeUso'
+import ExclusaoDeDados from './pages/ExclusaoDeDados'
 import NotFound from './pages/NotFound'
 import { PocketBaseConfirmFallback, RedefinirSenhaFromPath } from './pages/PocketBaseRedirects'
 
@@ -52,6 +55,11 @@ const App = () => (
 
             {/* Redefinição de senha (link do e-mail do PocketBase) */}
             <Route path="/redefinir-senha" element={<RedefinirSenha />} />
+
+            {/* Páginas públicas (LGPD) — sem autenticação */}
+            <Route path="/privacidade" element={<Privacidade />} />
+            <Route path="/termos-de-uso" element={<TermosDeUso />} />
+            <Route path="/exclusao-de-dados" element={<ExclusaoDeDados />} />
 
             {/* Link nativo do PocketBase (/_/#/auth/confirm-password-reset/{TOKEN})
                 ou fallbacks do servidor: leva à página de redefinição quando o

@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { useNavigate, Link } from 'react-router-dom'
 import { z } from 'zod'
 import {
   CheckCircle2,
@@ -323,6 +323,38 @@ export default function Index() {
           <p className="text-[#F5F1E8]/35 text-xs tracking-wide mt-auto">
             DRCLINIC CONNECT · Plataforma de atendimento via WhatsApp com inteligência artificial
           </p>
+
+          {/* Rodapé — links das páginas legais públicas (LGPD) */}
+          <footer className="mt-4 border-t border-[#F5F1E8]/10 pt-6">
+            <nav aria-label="Links institucionais">
+              <ul role="list" className="flex flex-wrap gap-x-6 gap-y-2 text-sm">
+                <li>
+                  <Link
+                    to="/privacidade"
+                    className="text-[#F5F1E8]/60 underline underline-offset-4 hover:text-[#D4B77D]"
+                  >
+                    Política de Privacidade
+                  </Link>
+                </li>
+                <li>
+                  <Link
+                    to="/termos-de-uso"
+                    className="text-[#F5F1E8]/60 underline underline-offset-4 hover:text-[#D4B77D]"
+                  >
+                    Termos de Uso
+                  </Link>
+                </li>
+                <li>
+                  <Link
+                    to="/exclusao-de-dados"
+                    className="text-[#F5F1E8]/60 underline underline-offset-4 hover:text-[#D4B77D]"
+                  >
+                    Exclusão de Dados
+                  </Link>
+                </li>
+              </ul>
+            </nav>
+          </footer>
         </div>
 
         {/* RIGHT — acesso à plataforma (login existente) */}
