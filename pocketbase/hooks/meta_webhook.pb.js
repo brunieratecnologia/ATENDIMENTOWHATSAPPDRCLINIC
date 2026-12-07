@@ -31,6 +31,10 @@
  *      falha → volta a queued com attempts++ (máx. 5), com backoff.
  *   7. TTL: texto da fila (mensagem e resposta) apagado 24h após created.
  *
+ * v0.0.21: o envio da resposta usa META_AUTHORIZED_PHONE (exclusivo da
+ * homologação de um único remetente), validado por SHA-256 contra
+ * META_AUTHORIZED_HASH e o hash do destinatário original antes de qualquer envio.
+ *
  * Importante: cada handler roda em uma VM JSVM isolada — nenhuma função ou
  * variável de nível superior é compartilhada entre handlers; toda a lógica
  * fica inline (regra do projeto).
@@ -382,9 +386,9 @@ onRecordAfterUpdateSuccess((e) => {
     const requestId = rec.getString('request_id')
     if (!requestId.startsWith('req_meta_')) return
 
-    // Somente respostas do ciclo do WhatsApp: o payload de fila guarda o hash do
-    // remetente, que o processador converte de volta para o número via registro
-    // inbound da fila (o número nunca é gravado em log ou em outro lugar).
+    // Somente respostas do ciclo do WhatsApp: a fila guarda apenas o hash do
+    // remetente; o número é recuperado no processador (ver META_AUTHORIZED_PHONE)
+    // e nunca é gravado em log ou em outro lugar.
     const nowIso = new Date().toISOString()
     try {
       // Último item inbound do mesmo conversation_id → sender_phone_hash e wamid.
@@ -460,7 +464,8 @@ onRecordAfterUpdateSuccess((e) => {
 }, 'maestro_events')
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Cron (a cada 1 minuto, v0.0.20): processador da fila meta_cycle_queue + TTL de 24h.
+// Cron (a cada 1 minuto, v0.0.20; envio com META_AUTHORIZED_PHONE em v0.0.21):
+// processador da fila meta_cycle_queue + TTL de 24h.
 // ─────────────────────────────────────────────────────────────────────────────
 cronAdd('meta_cycle_processor', '* * * * *', () => {
   const MAX_ATTEMPTS = 5
@@ -571,45 +576,76 @@ cronAdd('meta_cycle_processor', '* * * * *', () => {
     const srcWamid = payload && typeof payload === 'object' ? String(payload.wamid || '') : ''
     const requestId = payload && typeof payload === 'object' ? String(payload.request_id || '') : ''
 
-    // O número real do remetente: recuperado do registro inbound original da
-    // fila (que gravou o wa_to no momento da recepção) — nunca de log/receipt.
+    // ── Recuperação do número do remetente para o envio.
+    //    EXCLUSIVO da homologação de UM ÚNICO remetente autorizado: o número
+    //    vem do segredo META_AUTHORIZED_PHONE (somente dígitos, ex. 55…) e só é
+    //    usado se o SHA-256 dele bater com META_AUTHORIZED_HASH E com o hash do
+    //    destinatário da solicitação original (item de resposta e item inbound).
+    //    Qualquer divergência → envio bloqueado, item em erro terminal (sem
+    //    reenvio automático), nada do número em log ou em collection.
+    //    A operação multi-paciente exigirá armazenamento protegido dos
+    //    destinatários, com controle de acesso e expiração — este atalho não
+    //    deve ser usado para ela.
     let waTo = ''
-    if (hashRef.startsWith('HASH:')) {
-      const h = hashRef.slice(5)
+    let authBlockReason = ''
+    const authPhoneDigits = readSecret('META_AUTHORIZED_PHONE').replace(/\D/g, '')
+    const authHashCfg = readSecret('META_AUTHORIZED_HASH').trim().toLowerCase()
+    const destHash = hashRef.startsWith('HASH:') ? hashRef.slice(5) : ''
+    // Hash do remetente da solicitação ORIGINAL (item inbound de mesmo wamid).
+    let origHash = ''
+    if (srcWamid !== '') {
       try {
-        const inbounds = $app.findRecordsByFilter(
+        const orig = $app.findFirstRecordByFilter(
           'meta_cycle_queue',
-          "kind = 'inbound' && sender_phone_hash = {:h}",
-          '-created,id',
-          20,
-          0,
-          { h: h },
+          "kind = 'inbound' && wamid = {:w}",
+          { w: srcWamid },
         )
-        for (let j = 0; j < inbounds.length; j++) {
-          let p = null
-          try {
-            p = JSON.parse(inbounds[j].getString('payload') || '{}')
-          } catch (_) {
-            p = null
-          }
-          const wt = p && typeof p === 'object' ? String(p.wa_to || '') : ''
-          if (wt !== '') {
-            waTo = wt
-            break
-          }
-        }
+        if (orig) origHash = orig.getString('sender_phone_hash')
       } catch (_) {
-        waTo = ''
+        origHash = ''
+      }
+    }
+    if (authPhoneDigits === '' || authHashCfg === '') {
+      authBlockReason = 'remetente autorizado não configurado (META_AUTHORIZED_PHONE/HASH)'
+    } else if (!/^\d{10,15}$/.test(authPhoneDigits)) {
+      authBlockReason = 'bloqueado: META_AUTHORIZED_PHONE inválido'
+    } else {
+      const phoneHash = $security.sha256(authPhoneDigits)
+      if (phoneHash !== authHashCfg) {
+        authBlockReason = 'bloqueado: segredo diverge de META_AUTHORIZED_HASH'
+      } else if (destHash === '' || destHash !== origHash) {
+        authBlockReason = 'bloqueado: destinatário diverge da solicitação original'
+      } else if (phoneHash !== destHash) {
+        authBlockReason = 'bloqueado: destinatário diverge do hash autorizado'
+      } else {
+        waTo = authPhoneDigits
       }
     }
 
-    if (waTo === '' || text === '') {
+    if (authBlockReason !== '') {
+      console.error(
+        '[meta/cycle] envio bloqueado por autorização',
+        JSON.stringify({ reason: authBlockReason, request_id: requestId }),
+      )
       try {
         item.set('status', 'error')
-        item.set(
-          'last_error',
-          waTo === '' ? 'número do remetente indisponível (TTL expirado)' : 'resposta sem texto',
-        )
+        item.set('last_error', authBlockReason)
+        $app.save(item)
+      } catch (_) {}
+      try {
+        const st = $app.findFirstRecordByFilter('meta_integration_status', "singleton = 'meta'")
+        if (st) {
+          st.set('last_error', ('Envio de resposta bloqueado: ' + authBlockReason).slice(0, 1000))
+          $app.save(st)
+        }
+      } catch (_) {}
+      continue
+    }
+
+    if (text === '') {
+      try {
+        item.set('status', 'error')
+        item.set('last_error', 'resposta sem texto')
         $app.save(item)
       } catch (_) {}
       continue
