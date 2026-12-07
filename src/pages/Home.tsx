@@ -13,6 +13,7 @@ import {
   AudioLines,
   ListTodo,
   CheckCircle2,
+  ShieldCheck,
 } from 'lucide-react'
 import { useAuth } from '@/hooks/use-auth'
 import { useTeamMembers } from '@/hooks/use-team-members'
@@ -354,13 +355,6 @@ export default function Home() {
   })
   const formattedDate = currentDateStr.charAt(0).toUpperCase() + currentDateStr.slice(1)
 
-  const instanceStatus = instance?.status || 'disconnected'
-  const isConnected = instanceStatus === 'connected'
-  const isConnecting = instanceStatus === 'qrcode' || instanceStatus === 'creating'
-  const statusColor = isConnected ? 'bg-emerald-500' : isConnecting ? 'bg-amber-500' : 'bg-gray-500'
-  const statusText = isConnected ? 'Conectado' : isConnecting ? 'Conectando' : 'Desconectado'
-  const instanceLabel = instance?.instance_name || 'WhatsApp principal'
-
   const maxTotal = Math.max(...chartData.map((d) => d.total), 1)
 
   const getMessageSnippet = (text: string) => {
@@ -462,19 +456,15 @@ export default function Home() {
 
         <button
           type="button"
-          onClick={() => navigate('/conversas')}
+          onClick={() => navigate('/meta-painel')}
+          aria-label="Abrir painel de integração WhatsApp (Meta Cloud API)"
           className="group flex items-center gap-2.5 px-4 py-2.5 bg-white/80 hover:bg-white border border-border/40 rounded-full transition-all shadow-sm hover:shadow-md text-xs md:text-sm shrink-0 self-start md:self-auto"
         >
-          <div className="relative flex h-2 w-2 md:h-2.5 md:w-2.5">
-            {isConnected && (
-              <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
-            )}
-            <span className={cn('relative inline-flex rounded-full h-full w-full', statusColor)} />
-          </div>
-          <span className="font-semibold text-foreground/80">{statusText}</span>
+          <ShieldCheck className="h-4 w-4 text-emerald-600 shrink-0" />
+          <span className="font-semibold text-foreground/80">Meta Cloud API Oficial</span>
           <span className="text-muted-foreground/40">•</span>
           <span className="text-muted-foreground hidden sm:inline truncate max-w-[140px] font-medium">
-            {instanceLabel}
+            Painel de integração
           </span>
           <ChevronRight className="w-4 h-4 text-muted-foreground/60 group-hover:translate-x-0.5 transition-transform" />
         </button>

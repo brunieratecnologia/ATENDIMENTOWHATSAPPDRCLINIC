@@ -1,5 +1,7 @@
 import { useEffect, useRef } from 'react'
-import type { RecordModel, RecordSubscription } from 'pocketbase'
+import type { RecordSubscription } from 'pocketbase'
+type RecordModel = { id: string; [key: string]: any }
+export type { RecordModel }
 
 import pb from '@/lib/pocketbase/client'
 

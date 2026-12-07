@@ -25,6 +25,8 @@ export type Chat = {
   avatar: string
   instance_name?: string
   remote_jid?: string
+  phone?: string
+  category_ids?: string[]
   groupDetails?: { participants: number; colors: Record<string, string> }
   lastMessage?: { text: string; timestamp: string; fromMe?: boolean; type?: string }
 }

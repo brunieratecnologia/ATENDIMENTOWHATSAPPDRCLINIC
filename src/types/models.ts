@@ -18,7 +18,7 @@ export type CategoryColor =
   | 'pink'
   | 'rose'
 
-export interface Category {
+export interface Category extends Record<string, unknown> {
   id: string
   account_id: string
   name: string
@@ -57,7 +57,7 @@ export interface AccountInvite {
   updated: string
 }
 
-export interface AiAgent {
+export interface AiAgent extends Record<string, unknown> {
   id: string
   account_id?: string
   user_id: string
@@ -74,7 +74,7 @@ export interface User {
   avatar: string
 }
 
-export interface WhatsappInstance {
+export interface WhatsappInstance extends Record<string, unknown> {
   id: string
   account_id?: string
   user_id: string
@@ -96,12 +96,14 @@ export interface WhatsappInstance {
   updated: string
 }
 
-export interface Conversation {
+export interface Conversation extends Record<string, unknown> {
   id: string
   account_id?: string
   user_id: string
   instance_name: string
   remote_jid: string
+  category_ids?: string[]
+  phone?: string
   contact_name?: string
   contact_phone?: string
   is_group?: boolean
@@ -118,7 +120,6 @@ export interface Conversation {
   ai_agent_id?: string
   ai_enabled?: boolean
   ai_conversation_id?: string
-  category_ids?: string[]
   created: string
   updated: string
 }
@@ -134,7 +135,7 @@ export interface CrmContact {
   contact_name?: string
   avatar_url?: string
   notes?: string
-  stage: 'lead' | 'em_atendimento' | 'cliente' | 'perdido'
+  stage: string
   last_synced_at?: string
   // Empresa (migration 0024)
   company_id?: string
@@ -151,7 +152,7 @@ export interface CrmContact {
   updated: string
 }
 
-export interface CrmCompany {
+export interface CrmCompany extends Record<string, unknown> {
   id: string
   account_id?: string
   user_id: string
@@ -167,7 +168,7 @@ export interface CrmCompany {
   updated: string
 }
 
-export interface WhatsappMessage {
+export interface WhatsappMessage extends Record<string, unknown> {
   id: string
   account_id?: string
   user_id: string
@@ -195,7 +196,7 @@ export interface WhatsappMessage {
   updated: string
 }
 
-export interface Task {
+export interface Task extends Record<string, unknown> {
   id: string
   account_id?: string
   user_id: string

@@ -15,6 +15,7 @@ import Agentes from './pages/Agentes'
 import Tarefas from './pages/Tarefas'
 import Equipe from './pages/Equipe'
 import Homologacao from './pages/Homologacao'
+import MetaPainel from './pages/MetaPainel'
 import RedefinirSenha from './pages/RedefinirSenha'
 import Privacidade from './pages/Privacidade'
 import TermosDeUso from './pages/TermosDeUso'
@@ -50,6 +51,7 @@ const App = () => (
                 <Route path="/tarefas" element={<Tarefas />} />
                 <Route path="/equipe" element={<Equipe />} />
                 <Route path="/homologacao" element={<Homologacao />} />
+                <Route path="/meta-painel" element={<MetaPainel />} />
               </Route>
             </Route>
 

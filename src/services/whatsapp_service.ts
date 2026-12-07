@@ -15,12 +15,14 @@ export const criarInstancia = async (instanceName?: string, syncPeriodDays?: Syn
 }
 
 export const consultarStatusInstancia = async (instanceName: string) => {
-  return pb.send<{ status: string; instanceName: string; qrcodeBase64?: string }>(
-    `/backend/v1/whatsapp/instance-status?instanceName=${encodeURIComponent(instanceName)}`,
-    {
-      method: 'GET',
-    },
-  )
+  return pb.send<{
+    status: string
+    instanceName: string
+    qrcodeBase64?: string
+    state?: string
+  }>(`/backend/v1/whatsapp/instance-status?instanceName=${encodeURIComponent(instanceName)}`, {
+    method: 'GET',
+  })
 }
 
 export const desconectarInstancia = async (instanceName: string) => {

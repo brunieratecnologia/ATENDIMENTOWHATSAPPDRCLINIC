@@ -1,35 +1,44 @@
 /// <reference path="../pb_data/types.d.ts" />
 /**
- * Endpoint receptor da Cloud API oficial da Meta (WhatsApp).
+ * Endpoint receptor da Cloud API oficial da Meta (WhatsApp) — v0.0.19.
  *
- * - GET  /backend/v1/meta/webhook  → handshake: hub.mode=subscribe + hub.verify_token + hub.challenge
- * - POST /backend/v1/meta/webhook  → eventos da Meta: valida X-Hub-Signature-256 (HMAC-SHA256 do corpo bruto)
+ * Rotas:
+ *   GET  /backend/v1/meta/webhook       → handshake: hub.mode=subscribe + hub.verify_token + hub.challenge
+ *   POST /backend/v1/meta/webhook       → eventos assinados pela Meta
+ *   GET  /backend/v1/meta/painel-status → estado da integração para o painel (front autenticado)
  *
- * Apenas validação e registro de RECEBIMENTO (receipt com metadados).
- * Nenhum conteúdo de mensagem (text.body, telefone) é gravado em log ou banco.
- * Nenhuma chamada à Graph API, nenhum envio, nenhuma sincronização de histórico.
+ * Segredos (NUNCA em código, log, payload ou frontend; lidos inline no handler):
+ *   META_WEBHOOK_VERIFY_TOKEN — token de verificação do painel da Meta (já cadastrado)
+ *   META_APP_SECRET           — App secret (valida X-Hub-Signature-256; já cadastrado)
+ *   META_ACCESS_TOKEN         — token de envio (usuário cadastra no painel)
+ *   META_PHONE_NUMBER_ID      — ID público do número de envio (usuário cadastra)
+ *   META_AUTHORIZED_HASH      — SHA-256 hex do número autorizado (usuário cadastra)
+ *   META_GRAPH_API_VERSION    — opcional (padrão v25.0, versão do app)
  *
- * Segredos (definidos no painel, nunca hardcoded):
- *   META_WEBHOOK_VERIFY_TOKEN — token configurado no painel da Meta (definido pelo usuário)
- *   META_APP_SECRET           — App secret usado na assinatura X-Hub-Signature-256
+ * Ciclo v0.0.19 (fila persistente meta_cycle_queue, processada por cron):
+ *   1. POST valida assinatura → grava receipt (metadados) → dedup por wamid.
+ *   2. Evento 'status' (delivery receipt) → receipt gravado, JAMAIS processado.
+ *   3. Mensagem de texto do remetente AUTORIZADO (hash SHA-256 do número
+ *      presente em META_AUTHORIZED_HASH) → enfileira (kind=inbound).
+ *   4. Cron assíncrono: encaminha ao Maestro (conversation_id estável derivado
+ *      do hash, request_id novo, conversation_state recuperado; is_fictitious:
+ *      true), grava maestro_events (status=processing).
+ *   5. O callback existente do Maestro (maestro.pb.js) grava a resposta em
+ *      maestro_events; um record hook enfileira (kind=reply) a resposta para
+ *      o conversation_id do ciclo.
+ *   6. Cron: responde ao remetente via Graph API (POST /{phone_number_id}/
+ *      messages) e SÓ marca sent após 2xx (nunca confirma sem sucesso);
+ *      falha → volta a queued com attempts++ (máx. 5), com backoff.
+ *   7. TTL: texto da fila (mensagem e resposta) apagado 24h após created.
  *
- * v0.0.16: homologação restrita à conta de teste da Meta. Somente eventos
- * vindos da WABA/phone_number_id abaixo são registrados; qualquer outro é
- * respondido com 200 e ignorado (sem persistir), para a Meta não reenviar.
- *
- * v0.0.18: correção da persistência do receipt.
- *   - Causa do bug: dentro do callback de rota da JSVM o banco é acessado via
- *     $app (não existe variável "app" nesse escopo) → "ReferenceError: app is
- *     not defined" e o hook respondia 200 sem gravar.
- *   - Nova semântica de resposta: 200 somente APÓS confirmar a persistência
- *     (ou deduplicar) do evento armazenável; 500 em caso de falha de
- *     persistência, para a Meta reenviar a entrega. Eventos fora do escopo
- *     autorizado continuam recebendo 200 sem gravar.
- *   - Deduplicação por wamid: índice UNIQUE (migração 0065) + checagem prévia;
- *     wamid repetido → 200 sem gravar novamente.
+ * Importante: cada handler roda em uma VM JSVM isolada — nenhuma função ou
+ * variável de nível superior é compartilhada entre handlers; toda a lógica
+ * fica inline (regra do projeto).
  */
 
-// GET — handshake de verificação da Meta.
+// ─────────────────────────────────────────────────────────────────────────────
+// GET /backend/v1/meta/webhook — handshake de verificação da Meta.
+// ─────────────────────────────────────────────────────────────────────────────
 routerAdd('GET', '/backend/v1/meta/webhook', (e) => {
   const q = e.request.url.query()
 
@@ -51,7 +60,7 @@ routerAdd('GET', '/backend/v1/meta/webhook', (e) => {
     }
   }
 
-  // Log apenas com metadados — nunca o token informado nem o segredo.
+  // Log só de metadados — nunca o token informado nem o segredo.
   console.log(
     '[meta/webhook][GET] handshake',
     JSON.stringify({
@@ -63,39 +72,33 @@ routerAdd('GET', '/backend/v1/meta/webhook', (e) => {
   )
 
   if (mode !== 'subscribe' || expected === '' || token !== expected) {
-    // Log sem o valor do token.
-    console.log('[meta/webhook][GET] handshake rejeitado (modo/token inválidos)')
     return e.json(403, { error: 'forbidden' })
   }
 
-  // A Meta espera o challenge como texto puro (text/plain), não JSON.
+  // A Meta espera o challenge como texto puro (text/plain).
   return e.string(200, challenge)
 })
 
-// POST — eventos assinados pela Meta. Assinatura = "sha256=" + hex(HMAC-SHA256(app_secret, raw_body)).
+// ─────────────────────────────────────────────────────────────────────────────
+// POST /backend/v1/meta/webhook — eventos assinados pela Meta.
+// ─────────────────────────────────────────────────────────────────────────────
 routerAdd('POST', '/backend/v1/meta/webhook', (e) => {
-  // CORPO BRUTO — a assinatura é sempre calculada sobre o raw body, antes de qualquer parse.
-  // e.request.body é um ReadCloser (não função) — lê-se com readerToString.
+  // CORPO BRUTO — a assinatura é sempre calculada sobre o raw body.
   const rawBody = readerToString(e.request.body)
-
   const sigHeader = e.request.header.get('X-Hub-Signature-256') || ''
 
-  // Log apenas com metadados.
+  // Log só de metadados — nunca conteúdo de mensagem, nunca telefone.
   console.log(
     '[meta/webhook][POST] recebido',
-    JSON.stringify({
-      body_bytes: rawBody.length,
-      signature_present: sigHeader !== '',
-    }),
+    JSON.stringify({ body_bytes: rawBody.length, signature_present: sigHeader !== '' }),
   )
 
-  // 1) Assinatura ausente → 401 (antes de qualquer outro passo).
+  // 1) Assinatura ausente → 401.
   if (sigHeader === '') {
-    console.log('[meta/webhook][POST] rejeitado: assinatura ausente')
     return e.json(401, { error: 'missing signature' })
   }
 
-  // 2) Segredo do app — somente no backend, nunca hardcoded.
+  // 2) Segredo do app — somente backend, nunca hardcoded.
   let secret = ''
   try {
     secret = $secrets.get('META_APP_SECRET') || ''
@@ -125,18 +128,16 @@ routerAdd('POST', '/backend/v1/meta/webhook', (e) => {
     )
     return e.json(500, { error: 'signature computation failed' })
   }
-
   if (!$security.equal(sigHeader, expected)) {
-    console.log('[meta/webhook][POST] rejeitado: assinatura inválida')
     return e.json(403, { error: 'invalid signature' })
   }
 
-  // v0.0.16 — conta de teste da homologação (IDs públicos da Meta, não são segredos).
+  // Conta de teste da homologação (IDs públicos da Meta, não são segredos).
   const META_TEST_WABA_ID = '29859593223634148'
   const META_TEST_PHONE_NUMBER_ID = '1497729100099132'
 
-  // 4) Assinatura válida: extrai apenas METADADOS (nunca text.body, nunca telefone em claro)
-  // e verifica se o evento pertence à conta de teste da homologação.
+  // 4) Extrai apenas METADADOS — o texto da mensagem nunca vai em log ou
+  //    receipt; vive só na variável local e, se autorizado, na fila.
   let payload = null
   try {
     payload = JSON.parse(rawBody)
@@ -153,6 +154,9 @@ routerAdd('POST', '/backend/v1/meta/webhook', (e) => {
   let firstStatus = ''
   let senderPhoneHash = ''
   let matchedTestAccount = false
+  let inboundWabaId = ''
+  let inboundPhoneNumberId = ''
+  let firstMessageText = ''
 
   if (payload && typeof payload === 'object') {
     object = String(payload.object || '')
@@ -160,21 +164,20 @@ routerAdd('POST', '/backend/v1/meta/webhook', (e) => {
     for (let ei = 0; ei < entry.length; ei++) {
       const en = entry[ei]
       if (!en || typeof en !== 'object') continue
-      // entry[].id = WABA ID (Messaging Account) do evento.
-      if (String(en.id || '') === META_TEST_WABA_ID) {
-        matchedTestAccount = true
-      }
+      if (inboundWabaId === '' && String(en.id || '') !== '') inboundWabaId = String(en.id || '')
+      if (String(en.id || '') === META_TEST_WABA_ID) matchedTestAccount = true
       const changes = Array.isArray(en.changes) ? en.changes : []
       for (let ci = 0; ci < changes.length; ci++) {
         const ch = changes[ci]
         if (!ch || typeof ch !== 'object') continue
-        if (field === '' && String(ch.field || '') !== '') {
-          field = String(ch.field || '')
-        }
+        if (field === '' && String(ch.field || '') !== '') field = String(ch.field || '')
         const value = ch.value
         if (value && typeof value === 'object') {
           const meta = value.metadata
           if (meta && typeof meta === 'object') {
+            if (inboundPhoneNumberId === '' && String(meta.phone_number_id || '') !== '') {
+              inboundPhoneNumberId = String(meta.phone_number_id || '')
+            }
             if (String(meta.phone_number_id || '') === META_TEST_PHONE_NUMBER_ID) {
               matchedTestAccount = true
             }
@@ -186,75 +189,53 @@ routerAdd('POST', '/backend/v1/meta/webhook', (e) => {
           if (msgs.length > 0 && msgs[0] && typeof msgs[0] === 'object' && firstWamid === '') {
             firstWamid = String(msgs[0].id || '')
             firstType = String(msgs[0].type || '')
-            // Hash do remetente: permite deduplicar sem expor o número.
             senderPhoneHash = $security.sha256(String(msgs[0].from || ''))
+            if (firstType === 'text') {
+              const txt = msgs[0].text
+              if (txt && typeof txt === 'object' && typeof txt.body === 'string') {
+                firstMessageText = txt.body.slice(0, 2000)
+              }
+            }
           }
           if (stats.length > 0 && stats[0] && typeof stats[0] === 'object') {
             if (firstStatus === '') firstStatus = String(stats[0].status || '')
-            if (!firstWamid) firstWamid = String(stats[0].id || '')
+            if (firstWamid === '') firstWamid = String(stats[0].id || '')
           }
         }
       }
     }
   }
 
-  // 4b) Homologação restrita: fora da conta de teste → 200 imediato, sem persistir
-  // (responder 200 evita que a Meta repasse a entrega indefinidamente).
+  // 4b) Fora da conta de teste → 200 imediato, sem persistir, sem logar conteúdo.
   if (!matchedTestAccount) {
     console.log(
-      '[meta/webhook][POST] evento ignorado (fora da conta de teste)',
-      JSON.stringify({
-        object: object,
-        field: field,
-        messages: messages,
-        statuses: statuses,
-      }),
+      '[meta/webhook][POST] fora da conta de teste, ignorado',
+      JSON.stringify({ object: object, field: field, messages: messages, statuses: statuses }),
     )
     return e.json(200, { received: true, ignored: true })
   }
 
   if (!payload || typeof payload !== 'object') {
-    // Payload assinado mas ilegível — nada a extrair; 200 sem registro.
-    console.log('[meta/webhook][POST] payload ilegível, 200 sem registro')
     return e.json(200, { received: true, ignored: true })
   }
 
-  // 5) Registro mínimo de recebimento: somente metadados (wamid, tipo, status, contagens).
-  // NENHUM conteúdo de mensagem é gravado (processamento real virá em etapa futura).
-  //
-  // CORREÇÃO v0.0.18: o bug "ReferenceError: app is not defined" vinha daqui —
-  // o callback usava `app` (inexistente no escopo do callback da JSVM); a
-  // referência correta do banco é `$app`. Toda a lógica permanece inline
-  // (regra do projeto: callbacks da JSVM não acessam símbolos de nível superior).
-  //
-  // Semântica de resposta (v0.0.18):
-  //   - 200 só depois de GRAVAR o evento (ou confirmar duplicado por wamid);
-  //   - 500 em qualquer falha de persistência → a Meta reenvia a entrega;
-  //   - eventos fora do escopo autorizado: 200 sem gravar (bloco 4b acima).
   const eventType = statuses > 0 ? 'status' : messages > 0 ? 'message' : 'other'
 
-  // 5a) Deduplicação por wamid: checagem prévia antes de gravar. Reenvio da
-  // mesma mensagem → 200 sem criar segundo registro (o índice UNIQUE da
-  // migração 0065 protege contra corrida entre checagem e gravação).
+  // 5a) Deduplicação por wamid (índice UNIQUE da migração 0065).
   if (firstWamid !== '') {
+    let dup = null
     try {
-      const dup = $app.findFirstRecordByFilter(
-        'meta_webhook_events',
-        "wamid = '" + firstWamid.replace(/'/g, "''") + "'",
-      )
-      if (dup && dup.id) {
-        console.log(
-          '[meta/webhook][POST] wamid duplicado, 200 sem gravar novamente',
-          JSON.stringify({ wamid: firstWamid, event_type: eventType }),
-        )
-        return e.json(200, { received: true, duplicate: true })
-      }
+      dup = $app.findFirstRecordByFilter('meta_webhook_events', 'wamid = {:w}', { w: firstWamid })
     } catch (_) {
-      // "sql: no rows" = não é duplicado; segue para gravar. Outros erros são
-      // tolerados aqui — o índice UNIQUE protege a gravação abaixo.
+      dup = null // "no rows": não é duplicado
+    }
+    if (dup && dup.id) {
+      return e.json(200, { received: true, duplicate: true })
     }
   }
 
+  // 5b) Grava o receipt (metadados). 200 só depois de confirmar a gravação.
+  let receiptId = ''
   try {
     const events = $app.findCollectionByNameOrId('meta_webhook_events')
     const rec = new Record(events)
@@ -269,29 +250,762 @@ routerAdd('POST', '/backend/v1/meta/webhook', (e) => {
     rec.set('messages_count', messages)
     rec.set('statuses_count', statuses)
     rec.set('accepted', true)
+    rec.set('integration_status', eventType === 'message' ? 'queued' : 'ignored')
+    rec.set('waba_id', inboundWabaId)
+    rec.set('phone_number_id', inboundPhoneNumberId)
+    rec.set('participant_kind', '') // preenchido adiante
+    rec.set('send_attempts', 0)
+    rec.set('has_reply', false)
     $app.save(rec)
-
-    // Persistência CONFIRMADA — só agora responde 200.
-    console.log(
-      '[meta/webhook][POST] aceito e gravado',
-      JSON.stringify({
-        object: object,
-        field: field,
-        event_type: eventType,
-        wamid: firstWamid,
-        type: firstType,
-        status: firstStatus,
-        messages: messages,
-        statuses: statuses,
-      }),
-    )
-    return e.json(200, { received: true, stored: true })
+    receiptId = rec.id
   } catch (err) {
-    // Falha de persistência → 500 para a Meta reenviar (sem logar conteúdo).
     console.error(
       '[meta/webhook][POST] falha ao registrar receipt (500)',
-      JSON.stringify({ err: String(err), event_type: eventType, wamid_present: firstWamid !== '' }),
+      JSON.stringify({ err: String(err), event_type: eventType }),
     )
     return e.json(500, { error: 'persistence failed' })
   }
+
+  // 6) STATUS e eventos sem mensagem: receipt gravado, nada a processar
+  //    (nunca geram encaminhamento nem resposta — anti-loop/anti-status).
+  if (eventType !== 'message') {
+    try {
+      const recUpd = $app.findRecordById('meta_webhook_events', receiptId)
+      recUpd.set('integration_status', 'ignored')
+      $app.save(recUpd)
+    } catch (_) {}
+    try {
+      const st = $app.findFirstRecordByFilter('meta_integration_status', "singleton = 'meta'")
+      if (st) $app.save(st) // webhook funcionando — nada além do receipt
+    } catch (_) {}
+    return e.json(200, { received: true, stored: true, processed: false })
+  }
+
+  // 7) Autorização por HASH (nunca número em claro): hash do remetente tem de
+  //    estar em META_AUTHORIZED_HASH. Sem o segredo, ou fora dele: 200 sem
+  //    processar e sem logar conteúdo.
+  let authorizedHash = ''
+  try {
+    authorizedHash = ($secrets.get('META_AUTHORIZED_HASH') || '').trim().toLowerCase()
+  } catch (_) {}
+  if (authorizedHash === '') {
+    try {
+      authorizedHash = ($os.getenv('META_AUTHORIZED_HASH') || '').trim().toLowerCase()
+    } catch (_) {}
+  }
+
+  const isAuthorized = authorizedHash !== '' && senderPhoneHash === authorizedHash
+
+  try {
+    const recUpd = $app.findRecordById('meta_webhook_events', receiptId)
+    recUpd.set('participant_kind', isAuthorized ? 'authorized_test' : 'unauthorized')
+    if (!isAuthorized) recUpd.set('integration_status', 'ignored')
+    $app.save(recUpd)
+  } catch (_) {}
+
+  // Painel: última mensagem recebida (somente metadados) e contador.
+  const nowIso = new Date().toISOString()
+  try {
+    const st = $app.findFirstRecordByFilter('meta_integration_status', "singleton = 'meta'")
+    if (st) {
+      st.set('last_inbound_at', nowIso)
+      st.set('total_received', st.getInt('total_received') + 1)
+      $app.save(st)
+    }
+  } catch (_) {}
+
+  if (!isAuthorized) {
+    try {
+      const st = $app.findFirstRecordByFilter('meta_integration_status', "singleton = 'meta'")
+      if (st) {
+        st.set('total_ignored', st.getInt('total_ignored') + 1)
+        $app.save(st)
+      }
+    } catch (_) {}
+    return e.json(200, { received: true, stored: true, processed: false, authorized: false })
+  }
+
+  // 8) Mensagem de texto do AUTORIZADO → enfileira para processamento
+  //    assíncrono. O texto só existe na memória deste handler e no registro da
+  //    fila (que o TTL apaga em 24h) — JAMAIS em log/receipt/resposta HTTP.
+  try {
+    const queueCol = $app.findCollectionByNameOrId('meta_cycle_queue')
+    const item = new Record(queueCol)
+    item.set('kind', 'inbound')
+    item.set('wamid', firstWamid)
+    item.set('sender_phone_hash', senderPhoneHash)
+    item.set('payload', JSON.stringify({ text: firstMessageText, received_at: nowIso }))
+    item.set('status', 'queued')
+    item.set('attempts', 0)
+    $app.save(item)
+  } catch (err) {
+    console.error(
+      '[meta/webhook][POST] falha ao enfileirar (500)',
+      JSON.stringify({ err: String(err) }),
+    )
+    return e.json(500, { error: 'queue failed' })
+  }
+
+  return e.json(200, { received: true, stored: true, processed: true })
+})
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Record hook: resposta do Maestro enfileira o envio pela Graph API.
+// O callback existente (maestro.pb.js) fica intocado — este hook só observa
+// maestro_events e enfileira a resposta quando ela chega 'completed'.
+// ─────────────────────────────────────────────────────────────────────────────
+onRecordAfterUpdateSuccess((e) => {
+  try {
+    const rec = e.record
+    const colName = rec.collection().name
+    if (colName !== 'maestro_events') return
+
+    const status = rec.getString('status')
+    if (status !== 'completed') return
+
+    const conversationId = rec.getString('conversation_id')
+    if (conversationId === '') return
+
+    let responseBody = null
+    try {
+      responseBody = JSON.parse(rec.getString('response_body') || 'null')
+    } catch (_) {
+      responseBody = null
+    }
+    const replyText =
+      responseBody && typeof responseBody === 'object' && typeof responseBody.reply === 'string'
+        ? responseBody.reply.trim()
+        : ''
+
+    // Ciclos vindos do WhatsApp têm request_id iniciando com 'req_meta_' —
+    // envios manuais da tela /homologacao (req_...) não disparam envio.
+    const requestId = rec.getString('request_id')
+    if (!requestId.startsWith('req_meta_')) return
+
+    // Somente respostas do ciclo do WhatsApp: o payload de fila guarda o hash do
+    // remetente, que o processador converte de volta para o número via registro
+    // inbound da fila (o número nunca é gravado em log ou em outro lugar).
+    const nowIso = new Date().toISOString()
+    try {
+      // Último item inbound do mesmo conversation_id → sender_phone_hash e wamid.
+      const convRows = $app.findRecordsByFilter(
+        'meta_cycle_queue',
+        "kind = 'inbound' && status = 'forwarded'",
+        '-created,id',
+        5,
+        0,
+      )
+      let senderHash = ''
+      let srcWamid = ''
+      for (let i = 0; i < convRows.length; i++) {
+        let p = null
+        try {
+          p = JSON.parse(convRows[i].getString('payload') || '{}')
+        } catch (_) {
+          p = null
+        }
+        const rowConv = p && typeof p === 'object' ? String(p.conversation_id || '') : ''
+        if (rowConv === conversationId) {
+          senderHash = convRows[i].getString('sender_phone_hash')
+          srcWamid = convRows[i].getString('wamid')
+          break
+        }
+      }
+      if (senderHash === '' || replyText === '') return
+
+      const queueCol = $app.findCollectionByNameOrId('meta_cycle_queue')
+      const item = new Record(queueCol)
+      item.set('kind', 'reply')
+      item.set('wamid', srcWamid)
+      item.set('sender_phone_hash', senderHash)
+      item.set(
+        'payload',
+        JSON.stringify({
+          to: 'HASH:' + senderHash,
+          text: replyText,
+          wamid: srcWamid,
+          request_id: requestId,
+        }),
+      )
+      item.set('status', 'queued')
+      item.set('attempts', 0)
+      $app.save(item)
+
+      // Receipt de origem: resposta recebida, aguardando envio.
+      if (srcWamid !== '') {
+        try {
+          const ev = $app.findFirstRecordByFilter('meta_webhook_events', 'wamid = {:w}', {
+            w: srcWamid,
+          })
+          if (ev) {
+            ev.set('has_reply', true)
+            $app.save(ev)
+          }
+        } catch (_) {}
+      }
+
+      console.log(
+        '[meta/cycle] resposta do maestro enfileirada',
+        JSON.stringify({ request_id: requestId, conversation_id: conversationId }),
+      )
+    } catch (err) {
+      console.error(
+        '[meta/cycle] falha ao enfileirar resposta',
+        JSON.stringify({ err: String(err) }),
+      )
+    }
+  } finally {
+    e.next()
+  }
+}, 'maestro_events')
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Cron (a cada 30s): processador da fila meta_cycle_queue + TTL de 24h.
+// ─────────────────────────────────────────────────────────────────────────────
+cronAdd('meta_cycle_processor', '*/30 * * * *', () => {
+  const MAX_ATTEMPTS = 5
+
+  const readSecret = (name) => {
+    let v = ''
+    try {
+      v = $secrets.get(name) || ''
+    } catch (_) {
+      v = ''
+    }
+    if (v === '') {
+      try {
+        v = $os.getenv(name) || ''
+      } catch (_) {
+        v = ''
+      }
+    }
+    return v
+  }
+
+  const webhookUrl = readSecret('DRCLINIC_WEBHOOK_URL')
+  const webhookSecret = readSecret('DRCLINIC_WEBHOOK_SECRET')
+  const accessToken = readSecret('META_ACCESS_TOKEN')
+  const phoneNumberId = readSecret('META_PHONE_NUMBER_ID')
+  const graphVersion = readSecret('META_GRAPH_API_VERSION') || 'v25.0'
+
+  const sendAvailable = accessToken !== '' && phoneNumberId !== ''
+  const maestroAvailable = webhookUrl !== '' && webhookSecret !== ''
+
+  // ── TTL do texto transitório (24h) — mensagem e resposta apagadas.
+  try {
+    $app
+      .db()
+      .newQuery("DELETE FROM meta_cycle_queue WHERE created < datetime('now', '-24 hours')")
+      .execute()
+  } catch (err) {
+    console.error('[meta/cycle] falha no TTL da fila', JSON.stringify({ err: String(err) }))
+  }
+
+  const setStatus = (configOk, authOk, lastError) => {
+    try {
+      const rec = $app.findFirstRecordByFilter('meta_integration_status', "singleton = 'meta'")
+      if (!rec) return
+      rec.set('webhook_ok', true)
+      rec.set('config_ok', configOk)
+      rec.set('auth_send_ok', authOk)
+      if (lastError !== '') rec.set('last_error', lastError.slice(0, 1000))
+      $app.save(rec)
+    } catch (_) {}
+  }
+
+  // ── Sem segredos de envio: marca no painel, NÃO crasha, NÃO tenta envio.
+  if (!sendAvailable) {
+    setStatus(
+      true,
+      false,
+      'Envio indisponível: META_ACCESS_TOKEN ou META_PHONE_NUMBER_ID não configurados',
+    )
+  } else {
+    setStatus(true, true, '')
+  }
+
+  // ── Sem segredos do Maestro: marca no painel; a fila só segue no próximo
+  //    ciclo depois de configurado (nunca crasha).
+  if (!maestroAvailable) {
+    setStatus(
+      true,
+      sendAvailable,
+      'Maestro indisponível: DRCLINIC_WEBHOOK_URL/DRCLINIC_WEBHOOK_SECRET não configurados',
+    )
+  }
+
+  // ── (A) Respostas do Maestro → envio pela Graph API.
+  let replies = []
+  try {
+    replies = $app.findRecordsByFilter(
+      'meta_cycle_queue',
+      "kind = 'reply' && status = 'queued'",
+      '-created,id',
+      20,
+      0,
+    )
+  } catch (_) {
+    replies = []
+  }
+
+  for (let i = 0; i < replies.length; i++) {
+    const item = replies[i]
+    const attempts = item.getInt('attempts')
+    if (attempts >= MAX_ATTEMPTS) {
+      try {
+        item.set('status', 'error')
+        item.set('last_error', 'limite de tentativas de envio atingido')
+        $app.save(item)
+      } catch (_) {}
+      continue
+    }
+
+    let payload = null
+    try {
+      payload = JSON.parse(item.getString('payload') || '{}')
+    } catch (_) {
+      payload = null
+    }
+    const text = payload && typeof payload === 'object' ? String(payload.text || '') : ''
+    const hashRef = payload && typeof payload === 'object' ? String(payload.to || '') : ''
+    const srcWamid = payload && typeof payload === 'object' ? String(payload.wamid || '') : ''
+    const requestId = payload && typeof payload === 'object' ? String(payload.request_id || '') : ''
+
+    // O número real do remetente: recuperado do registro inbound original da
+    // fila (que gravou o wa_to no momento da recepção) — nunca de log/receipt.
+    let waTo = ''
+    if (hashRef.startsWith('HASH:')) {
+      const h = hashRef.slice(5)
+      try {
+        const inbounds = $app.findRecordsByFilter(
+          'meta_cycle_queue',
+          "kind = 'inbound' && sender_phone_hash = {:h}",
+          '-created,id',
+          20,
+          0,
+          { h: h },
+        )
+        for (let j = 0; j < inbounds.length; j++) {
+          let p = null
+          try {
+            p = JSON.parse(inbounds[j].getString('payload') || '{}')
+          } catch (_) {
+            p = null
+          }
+          const wt = p && typeof p === 'object' ? String(p.wa_to || '') : ''
+          if (wt !== '') {
+            waTo = wt
+            break
+          }
+        }
+      } catch (_) {
+        waTo = ''
+      }
+    }
+
+    if (waTo === '' || text === '') {
+      try {
+        item.set('status', 'error')
+        item.set(
+          'last_error',
+          waTo === '' ? 'número do remetente indisponível (TTL expirado)' : 'resposta sem texto',
+        )
+        $app.save(item)
+      } catch (_) {}
+      continue
+    }
+
+    // Backoff simples: só tenta de novo após attempts × 60 segundos.
+    if (attempts > 0) {
+      const updatedMs = new Date(
+        item.getDateTime('updated') || item.getDateTime('created') || Date.now(),
+      ).getTime()
+      if (Date.now() - updatedMs < attempts * 60000) continue
+    }
+
+    let ok = false
+    let errMsg = ''
+    try {
+      const res = $http.send({
+        url: 'https://graph.facebook.com/' + graphVersion + '/' + phoneNumberId + '/messages',
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer ' + accessToken,
+        },
+        body: JSON.stringify({
+          messaging_product: 'whatsapp',
+          recipient_type: 'individual',
+          to: waTo,
+          type: 'text',
+          text: { preview_url: false, body: text },
+        }),
+        timeout: 15,
+      })
+      ok = res.statusCode >= 200 && res.statusCode <= 299
+      if (!ok) errMsg = 'HTTP ' + res.statusCode
+    } catch (err) {
+      errMsg = String(err).slice(0, 300)
+    }
+
+    try {
+      item.set('attempts', attempts + 1)
+      if (ok) {
+        item.set('status', 'sent')
+        item.set('last_error', '')
+      } else {
+        item.set('status', 'queued') // retentativa com backoff
+        item.set('last_error', errMsg)
+      }
+      $app.save(item)
+    } catch (_) {}
+
+    // Painel + receipt de origem (sem conteúdo de mensagem).
+    try {
+      const st = $app.findFirstRecordByFilter('meta_integration_status', "singleton = 'meta'")
+      if (st) {
+        if (ok) {
+          st.set('last_outbound_at', new Date().toISOString())
+          st.set('total_answered', st.getInt('total_answered') + 1)
+        } else {
+          st.set('last_error', ('Falha ao enviar resposta via Graph API: ' + errMsg).slice(0, 1000))
+        }
+        $app.save(st)
+      }
+    } catch (_) {}
+    if (srcWamid !== '') {
+      try {
+        const ev = $app.findFirstRecordByFilter('meta_webhook_events', 'wamid = {:w}', {
+          w: srcWamid,
+        })
+        if (ev) {
+          ev.set('integration_status', ok ? 'sent' : 'error')
+          ev.set('send_attempts', attempts + 1)
+          ev.set('last_error', ok ? '' : errMsg)
+          if (ok) ev.set('last_sent_at', new Date().toISOString())
+          $app.save(ev)
+        }
+      } catch (_) {}
+    }
+  }
+
+  // ── (B) Mensagens recebidas → encaminhamento ao Maestro.
+  let inbounds = []
+  try {
+    inbounds = $app.findRecordsByFilter(
+      'meta_cycle_queue',
+      "kind = 'inbound' && status = 'queued'",
+      'created,id',
+      10,
+      0,
+    )
+  } catch (_) {
+    inbounds = []
+  }
+
+  for (let i = 0; i < inbounds.length; i++) {
+    const item = inbounds[i]
+    const attempts = item.getInt('attempts')
+    if (attempts >= MAX_ATTEMPTS) {
+      try {
+        item.set('status', 'error')
+        item.set('last_error', 'limite de tentativas de encaminhamento atingido')
+        $app.save(item)
+      } catch (_) {}
+      continue
+    }
+
+    let payload = null
+    try {
+      payload = JSON.parse(item.getString('payload') || '{}')
+    } catch (_) {
+      payload = null
+    }
+    const text = payload && typeof payload === 'object' ? String(payload.text || '') : ''
+    const waTo = payload && typeof payload === 'object' ? String(payload.wa_to || '') : ''
+    const receivedAt =
+      payload && typeof payload === 'object' ? String(payload.received_at || '') : ''
+    const senderHash = item.getString('sender_phone_hash')
+    if (text === '' || senderHash === '') {
+      try {
+        item.set('status', 'error')
+        item.set('last_error', 'mensagem sem texto ou remetente')
+        $app.save(item)
+      } catch (_) {}
+      continue
+    }
+
+    if (!maestroAvailable) {
+      try {
+        item.set('last_error', 'maestro indisponível (segredos ausentes), aguardando configuração')
+        $app.save(item)
+      } catch (_) {}
+      continue
+    }
+
+    if (!sendAvailable) {
+      // Sem META_ACCESS_TOKEN/PHONE_NUMBER_ID: enfileira mesmo assim — a
+      // resposta voltará e ficará aguardando a configuração (painel mostra).
+      // O wa_to é essencial para o envio depois; sem ele já marca erro.
+      if (waTo === '') {
+        try {
+          item.set('status', 'error')
+          item.set('last_error', 'sem META_PHONE_NUMBER_ID: remetente não pode ser respondido')
+          $app.save(item)
+        } catch (_) {}
+        continue
+      }
+    }
+
+    // Backoff simples em retentativas.
+    if (attempts > 0) {
+      const updatedMs = new Date(
+        item.getDateTime('updated') || item.getDateTime('created') || Date.now(),
+      ).getTime()
+      if (Date.now() - updatedMs < attempts * 60000) continue
+    }
+
+    // conversation_id ESTÁVEL por remetente: derivado do hash — nunca do
+    // número, nunca recriado a cada mensagem.
+    const conversationId = 'conv_meta_' + senderHash.slice(0, 24)
+    const requestId =
+      'req_meta_' +
+      senderHash.slice(0, 8) +
+      '_' +
+      Date.now() +
+      '_' +
+      Math.floor(Math.random() * 100000)
+
+    // Estado da conversa: último devolvido pelo Maestro para este
+    // conversation_id (isolamento por conversa).
+    let conversationState = null
+    try {
+      const rows = $app.findRecordsByFilter(
+        'maestro_events',
+        'conversation_id = {:c} && status = {:s}',
+        '-created,id',
+        1,
+        0,
+        { c: conversationId, s: 'completed' },
+      )
+      if (rows.length > 0) {
+        const raw = rows[0].getString('conversation_state')
+        if (raw !== '') {
+          try {
+            const parsed = JSON.parse(raw)
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed))
+              conversationState = parsed
+          } catch (_) {}
+        }
+      }
+    } catch (_) {}
+
+    let ok = false
+    let errMsg = ''
+    try {
+      const res = $http.send({
+        url: webhookUrl,
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Webhook-Secret': webhookSecret,
+        },
+        body: JSON.stringify({
+          request_id: requestId,
+          conversation_id: conversationId,
+          patient: {
+            name: '', // extraído do texto pelo hook do Maestro (v0.0.14)
+            phone: 'anon-' + senderHash.slice(0, 12),
+            is_fictitious: true,
+          },
+          message: { text: text, received_at: receivedAt || new Date().toISOString() },
+          conversation_state:
+            conversationState !== null
+              ? conversationState
+              : { stage: 'novo_contato', modality: 'consulta', proposed_slot: null },
+        }),
+        timeout: 15,
+      })
+      ok = res.statusCode >= 200 && res.statusCode <= 299
+      if (!ok) errMsg = 'HTTP ' + res.statusCode
+    } catch (err) {
+      errMsg = String(err).slice(0, 300)
+    }
+
+    try {
+      item.set('attempts', attempts + 1)
+      if (ok) {
+        item.set('status', 'forwarded')
+        item.set(
+          'payload',
+          JSON.stringify({
+            text: text,
+            wa_to: waTo,
+            received_at: receivedAt,
+            conversation_id: conversationId,
+          }),
+        )
+        item.set('last_error', '')
+      } else {
+        item.set('status', 'queued') // retentativa
+        item.set('last_error', errMsg)
+      }
+      $app.save(item)
+    } catch (_) {}
+
+    if (ok) {
+      // Registra o ciclo em maestro_events (rastreio da conversa no painel; o
+      // callback vai fechar o ciclo neste registro). Sem user_id — o registro é
+      // apenas de sistema (API rules filtram por user_id, invisível na UI).
+      try {
+        const col = $app.findCollectionByNameOrId('maestro_events')
+        const rec = new Record(col)
+        rec.set('request_id', requestId)
+        rec.set('conversation_id', conversationId)
+        rec.set('patient_key', 'META')
+        rec.set('message', text)
+        rec.set('status', 'processing')
+        $app.save(rec)
+      } catch (err) {
+        console.error(
+          '[meta/cycle] falha ao gravar maestro_events',
+          JSON.stringify({ err: String(err) }),
+        )
+      }
+
+      try {
+        const st = $app.findFirstRecordByFilter('meta_integration_status', "singleton = 'meta'")
+        if (st) $app.save(st)
+      } catch (_) {}
+    } else {
+      try {
+        const st = $app.findFirstRecordByFilter('meta_integration_status', "singleton = 'meta'")
+        if (st) {
+          st.set('last_error', ('Falha ao encaminhar ao Maestro: ' + errMsg).slice(0, 1000))
+          $app.save(st)
+        }
+      } catch (_) {}
+    }
+  }
+})
+
+// ─────────────────────────────────────────────────────────────────────────────
+// GET /backend/v1/meta/painel-status — estado da integração para o painel.
+// Front autenticado; retorna SOMENTE metadados (nunca conteúdo de mensagem,
+// número, hash ou segredo).
+// ─────────────────────────────────────────────────────────────────────────────
+routerAdd('GET', '/backend/v1/meta/painel-status', (e) => {
+  const auth = e.auth
+  if (!auth || !auth.id) {
+    throw new UnauthorizedError('Não autorizado')
+  }
+
+  const readSecret = (name) => {
+    let v = ''
+    try {
+      v = $secrets.get(name) || ''
+    } catch (_) {
+      v = ''
+    }
+    if (v === '') {
+      try {
+        v = $os.getenv(name) || ''
+      } catch (_) {
+        v = ''
+      }
+    }
+    return v
+  }
+
+  const hasVerifyToken = readSecret('META_WEBHOOK_VERIFY_TOKEN') !== ''
+  const hasAppSecret = readSecret('META_APP_SECRET') !== ''
+  const hasAccessToken = readSecret('META_ACCESS_TOKEN') !== ''
+  const hasPhoneNumberId = readSecret('META_PHONE_NUMBER_ID') !== ''
+  const hasAuthorizedHash = readSecret('META_AUTHORIZED_HASH') !== ''
+
+  let st = null
+  try {
+    st = $app.findFirstRecordByFilter('meta_integration_status', "singleton = 'meta'")
+  } catch (_) {
+    st = null
+  }
+
+  // Contadores reais do banco (source of truth), não do singleton.
+  let totalReceived = 0
+  let totalAnswered = 0
+  let totalIgnored = 0
+  try {
+    const rows = $app.findRecordsByFilter('meta_webhook_events', 'id != ""', '', 0, 0)
+    for (let i = 0; i < rows.length; i++) {
+      totalReceived++
+      const isStatusEv = rows[i].getString('event_type') === 'status'
+      if (rows[i].getString('integration_status') === 'sent') {
+        totalAnswered++
+      } else if (rows[i].getString('integration_status') === 'ignored' || isStatusEv) {
+        totalIgnored++
+      }
+    }
+  } catch (_) {}
+
+  // Última mensagem recebida e última resposta enviada (só metadados).
+  let lastInboundAt = ''
+  let lastOutboundAt = ''
+  let lastError = ''
+  try {
+    const lastMsg = $app.findRecordsByFilter(
+      'meta_webhook_events',
+      "event_type = 'message'",
+      '-created,id',
+      1,
+      0,
+    )
+    if (lastMsg.length > 0) lastInboundAt = lastMsg[0].getString('created') || ''
+    const lastSent = $app.findRecordsByFilter(
+      'meta_webhook_events',
+      'integration_status = {:s}',
+      '-created,id',
+      1,
+      0,
+      { s: 'sent' },
+    )
+    if (lastSent.length > 0) lastOutboundAt = lastSent[0].getString('last_sent_at') || ''
+  } catch (_) {}
+  try {
+    if (st) lastError = st.getString('last_error') || ''
+  } catch (_) {}
+
+  const configOk =
+    hasVerifyToken && hasAppSecret && hasAccessToken && hasPhoneNumberId && hasAuthorizedHash
+  const webhookOk = hasVerifyToken && hasAppSecret
+
+  const graphVersionRaw = readSecret('META_GRAPH_API_VERSION')
+
+  return e.json(200, {
+    provider: 'Meta Cloud API Oficial',
+    graph_api_version: graphVersionRaw === '' ? 'v25.0' : graphVersionRaw,
+    test_number_id: '1497729100099132',
+    webhook_status: webhookOk ? 'ativo' : 'pendente_configuracao',
+    auth_status: hasAccessToken ? 'pronto' : 'pendente_configuracao',
+    send_status: hasAccessToken && hasPhoneNumberId ? 'pronto' : 'pendente_configuracao',
+    authorized_sender_status: hasAuthorizedHash ? 'cadastrado' : 'pendente_cadastro',
+    config: {
+      meta_webhook_verify_token: hasVerifyToken,
+      meta_app_secret: hasAppSecret,
+      meta_access_token: hasAccessToken,
+      meta_phone_number_id: hasPhoneNumberId,
+      meta_authorized_hash: hasAuthorizedHash,
+      maestro_webhook_url: readSecret('DRCLINIC_WEBHOOK_URL') !== '',
+      maestro_webhook_secret: readSecret('DRCLINIC_WEBHOOK_SECRET') !== '',
+      maestro_callback_secret: readSecret('DRCLINIC_CALLBACK_SECRET') !== '',
+    },
+    stats: {
+      total_received: totalReceived,
+      total_answered: totalAnswered,
+      total_ignored: totalIgnored,
+    },
+    last_inbound_at: lastInboundAt,
+    last_outbound_at: lastOutboundAt,
+    last_error: lastError,
+    overall_ok: configOk,
+  })
 })

@@ -240,6 +240,8 @@ type ChatAreaProps = {
   onLoadOlder?: () => Promise<{ inserted: number; hasMore: boolean }>
   isMobile: boolean
   highlightMsgId?: string | null
+  isArchived?: boolean
+  onArchive?: (archived: boolean) => void
 }
 
 export function ChatArea({
@@ -250,7 +252,22 @@ export function ChatArea({
   onLoadOlder,
   isMobile,
   highlightMsgId,
+  isArchived: isArchivedProp,
+  onArchive,
 }: ChatAreaProps) {
+  const isArchived = isArchivedProp === true
+
+  const handleToggleArchive = async () => {
+    if (!chat?.id) return
+    try {
+      await alternarArquivamentoConversa(chat.id, !isArchived)
+      onArchive?.(!isArchived)
+      toast.success(isArchived ? 'Conversa desarquivada' : 'Conversa arquivada')
+    } catch (err: any) {
+      toast.error('Erro ao arquivar: ' + (err?.message || 'tente novamente'))
+    }
+  }
+
   const [inputText, setInputText] = useState('')
   const [isSending, setIsSending] = useState(false)
   const [mediaModalOpen, setMediaModalOpen] = useState(false)
@@ -470,7 +487,7 @@ export function ChatArea({
   const [recordingDuration, setRecordingDuration] = useState(0)
   const mediaRecorderRef = useRef<MediaRecorder | null>(null)
   const audioChunksRef = useRef<Blob[]>([])
-  const recordingIntervalRef = useRef<NodeJS.Timeout | null>(null)
+  const recordingIntervalRef = useRef<number | null>(null)
   const streamRef = useRef<MediaStream | null>(null)
 
   useEffect(() => {

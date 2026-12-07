@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-07T00:56:34.065Z",
+  "generatedAt": "2026-12-07T01:08:38.778Z",
   "collections": [
     {
       "name": "users",
@@ -167,6 +167,24 @@
           "required": false,
           "system": false,
           "collectionRef": "accounts"
+        },
+        {
+          "name": "provider_label",
+          "type": "text",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "meta_test_number",
+          "type": "text",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "meta_configured",
+          "type": "bool",
+          "required": false,
+          "system": false
         }
       ],
       "indexes": [
@@ -1601,6 +1619,176 @@
         "CREATE UNIQUE INDEX idx_maestro_request_id ON maestro_events (request_id)",
         "CREATE INDEX idx_maestro_user_created ON maestro_events (user_id, created DESC)",
         "CREATE INDEX `idx_maestro_conv_created` ON `maestro_events` (conversation_id, created)"
+      ]
+    },
+    {
+      "name": "meta_integration_status",
+      "type": "base",
+      "apiRules": {
+        "list": "",
+        "view": "",
+        "create": null,
+        "update": null,
+        "delete": null
+      },
+      "fields": [
+        {
+          "name": "singleton",
+          "type": "text",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "provider",
+          "type": "text",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "webhook_ok",
+          "type": "bool",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "auth_send_ok",
+          "type": "bool",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "config_ok",
+          "type": "bool",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "last_inbound_at",
+          "type": "date",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "last_outbound_at",
+          "type": "date",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "last_error",
+          "type": "text",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "total_received",
+          "type": "number",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "total_answered",
+          "type": "number",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "total_ignored",
+          "type": "number",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "created",
+          "type": "autodate",
+          "required": false,
+          "system": false,
+          "autodateTriggers": ["onCreate"]
+        },
+        {
+          "name": "updated",
+          "type": "autodate",
+          "required": false,
+          "system": false,
+          "autodateTriggers": ["onCreate", "onUpdate"]
+        }
+      ],
+      "indexes": [
+        "CREATE UNIQUE INDEX idx_meta_status_singleton ON meta_integration_status (singleton)"
+      ]
+    },
+    {
+      "name": "meta_cycle_queue",
+      "type": "base",
+      "apiRules": {
+        "list": null,
+        "view": null,
+        "create": null,
+        "update": null,
+        "delete": null
+      },
+      "fields": [
+        {
+          "name": "kind",
+          "type": "text",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "wamid",
+          "type": "text",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "sender_phone_hash",
+          "type": "text",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "payload",
+          "type": "json",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "status",
+          "type": "text",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "attempts",
+          "type": "number",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "last_error",
+          "type": "text",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "created",
+          "type": "autodate",
+          "required": false,
+          "system": false,
+          "autodateTriggers": ["onCreate"]
+        },
+        {
+          "name": "updated",
+          "type": "autodate",
+          "required": false,
+          "system": false,
+          "autodateTriggers": ["onCreate", "onUpdate"]
+        }
+      ],
+      "indexes": [
+        "CREATE INDEX idx_cycle_queue_kind_status ON meta_cycle_queue (kind, status)",
+        "CREATE INDEX idx_cycle_queue_created ON meta_cycle_queue (created)",
+        "CREATE INDEX idx_cycle_queue_hash ON meta_cycle_queue (sender_phone_hash)"
       ]
     }
   ]

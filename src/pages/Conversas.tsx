@@ -42,7 +42,7 @@ import {
   reimportarHistorico,
   sincronizarConversa,
   factoryReset,
-  arquivarConversa,
+  alternarArquivamentoConversa as arquivarConversa,
   type SyncPeriod,
 } from '@/services/whatsapp_service'
 import { Input } from '@/components/ui/input'
@@ -278,18 +278,6 @@ export default function Conversas() {
     setHighlightMsgId(null)
   }
 
-  const handleArchive = async (conversationId: string, archived: boolean) => {
-    try {
-      await arquivarConversa(conversationId, archived)
-      if (activeChatId === conversationId && archived !== showArchived) {
-        setActiveChatId(null)
-      }
-      toast.success(archived ? 'Conversa arquivada' : 'Conversa desarquivada')
-    } catch (error: any) {
-      toast.error('Erro ao arquivar: ' + (error.message || 'Erro desconhecido'))
-    }
-  }
-
   const handleSendMessage = async (text: string) => {
     if (!instance?.instance_name || !activeConversation?.remote_jid) {
       throw new Error('Instância não conectada ou conversa inválida')
@@ -520,7 +508,6 @@ export default function Conversas() {
                 onSendMessage={handleSendMessage}
                 onSendMedia={handleSendMedia}
                 onLoadOlder={handleLoadOlder}
-                onArchive={(archived) => handleArchive(activeChatWithMessages.id, archived)}
                 isArchived={activeConversation?.archived === true}
                 isMobile={isMobile}
                 highlightMsgId={highlightMsgId}

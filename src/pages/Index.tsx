@@ -3,7 +3,6 @@ import { useNavigate, Link } from 'react-router-dom'
 import { z } from 'zod'
 import {
   CheckCircle2,
-  QrCode,
   Loader2,
   Sparkles,
   Milestone,
@@ -28,7 +27,6 @@ import {
 } from '@/components/ui/dialog'
 import { useAuth } from '@/hooks/use-auth'
 import { cn } from '@/lib/utils'
-import { useQrConnection } from '@/hooks/use-qr-connection'
 
 const signUpSchema = z.object({
   name: z.string().min(3, 'Nome deve ter no mínimo 3 caracteres'),
@@ -146,15 +144,6 @@ export default function Index() {
   useEffect(() => {
     if (user && !loading && step === 1) navigate('/home', { replace: true })
   }, [user, loading, step, navigate])
-
-  const handleConnected = React.useCallback(() => setStep(3), [])
-
-  const { qrCodeBase64, isGenerating, pollErrors, generateQrCode } =
-    useQrConnection(handleConnected)
-
-  useEffect(() => {
-    if (step === 2 && !qrCodeBase64 && !isGenerating && pollErrors === 0) generateQrCode()
-  }, [step, qrCodeBase64, isGenerating, pollErrors, generateQrCode])
 
   const handleForgotSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -506,44 +495,49 @@ export default function Index() {
                   <h2 className="font-serif text-2xl font-bold text-[#F5F1E8]">
                     Conectar WhatsApp
                   </h2>
-                  <p className="text-[#F5F1E8]/50 text-sm mt-1">Abra o app e escaneie o QR Code</p>
+                  <p className="text-[#F5F1E8]/50 text-sm mt-1">
+                    Provedor:{' '}
+                    <span className="text-[#D4B77D] font-semibold">Meta Cloud API Oficial</span>
+                  </p>
                 </div>
-                <div className="w-52 h-52 bg-[#F5F1E8] rounded-2xl flex items-center justify-center overflow-hidden shadow-xl shadow-black/40">
-                  {isGenerating ? (
-                    <div className="flex flex-col items-center gap-3">
-                      <Loader2 className="w-8 h-8 animate-spin text-[#193C32]" />
-                      <p className="text-xs text-[#193C32]/70 font-medium animate-pulse">
-                        Gerando...
-                      </p>
-                    </div>
-                  ) : qrCodeBase64 ? (
-                    <img
-                      src={
-                        qrCodeBase64.startsWith('data:')
-                          ? qrCodeBase64
-                          : `data:image/png;base64,${qrCodeBase64}`
-                      }
-                      alt="QR Code de conexão do WhatsApp"
-                      width={176}
-                      height={176}
-                      className="w-44 h-44 object-contain mix-blend-multiply"
-                    />
-                  ) : pollErrors >= 1 ? (
-                    <div className="flex flex-col items-center gap-3 p-4 text-center">
-                      <p className="text-sm text-red-700 font-medium">Conexão instável</p>
-                      <Button variant="outline" size="sm" onClick={generateQrCode}>
-                        Tentar novamente
-                      </Button>
-                    </div>
-                  ) : (
-                    <QrCode className="w-16 h-16 text-[#193C32]/20" />
-                  )}
+
+                {/* Homologação via Meta Cloud API: sem QR Code e sem Evolution API
+                    (o código antigo permanece no projeto, apenas oculto aqui). */}
+                <div className="w-full flex flex-col gap-3 text-sm">
+                  <div className="rounded-xl border border-[#F5F1E8]/10 bg-[#F5F1E8]/[0.04] p-4 flex flex-col gap-2">
+                    <p className="text-[#F5F1E8] font-semibold text-sm">Conexão oficial da Meta</p>
+                    <p className="text-[#F5F1E8]/60 text-xs leading-relaxed">
+                      Esta homologação usa a Meta Cloud API oficial. Não há QR Code: o número de
+                      teste é configurado direto no painel da Meta for Developers e as credenciais
+                      são cadastradas com segurança no servidor.
+                    </p>
+                  </div>
+
+                  <div className="rounded-xl border border-[#F5F1E8]/10 bg-[#F5F1E8]/[0.04] p-4 flex flex-col gap-2">
+                    <p className="text-[#F5F1E8] font-semibold text-sm">Número de teste</p>
+                    <p className="text-[#F5F1E8]/60 text-xs leading-relaxed">
+                      Somente o participante de teste autorizado é atendido nesta fase. Pacientes
+                      reais e o número definitivo da clínica não são atendidos.
+                    </p>
+                  </div>
+
+                  <Button
+                    type="button"
+                    onClick={() => navigate('/meta-painel')}
+                    className="w-full h-11 rounded-xl bg-[#D4B77D] hover:bg-[#C7A96C] text-[#193C32] font-semibold shadow-lg shadow-black/30 transition-all active:scale-[.98]"
+                  >
+                    Abrir painel de integração
+                  </Button>
+
+                  <Button
+                    type="button"
+                    variant="outline"
+                    onClick={() => setStep(3)}
+                    className="w-full h-11 rounded-xl border-[#F5F1E8]/20 text-[#F5F1E8]/80 hover:bg-[#F5F1E8]/10"
+                  >
+                    Continuar
+                  </Button>
                 </div>
-                <p className="text-center text-xs text-[#F5F1E8]/40 leading-relaxed">
-                  No WhatsApp, acesse{' '}
-                  <span className="text-[#F5F1E8]/65 font-medium">Aparelhos Conectados</span> e
-                  aponte a câmera.
-                </p>
               </div>
             )}
 
