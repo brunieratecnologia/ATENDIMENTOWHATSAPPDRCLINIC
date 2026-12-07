@@ -1,6 +1,6 @@
 /// <reference path="../pb_data/types.d.ts" />
 /**
- * Endpoint receptor da Cloud API oficial da Meta (WhatsApp) — v0.0.22.
+ * Endpoint receptor da Cloud API oficial da Meta (WhatsApp) — v0.0.23.
  *
  * Rotas:
  *   GET  /backend/v1/meta/webhook       → handshake: hub.mode=subscribe + hub.verify_token + hub.challenge
@@ -14,6 +14,15 @@
  *   META_PHONE_NUMBER_ID      — ID público do número de envio (usuário cadastra)
  *   META_AUTHORIZED_HASH      — SHA-256 hex do número autorizado (usuário cadastra)
  *   META_GRAPH_API_VERSION    — opcional (padrão v25.0, versão do app)
+ *   META_RECIPIENT_PHONE      — v0.0.23: destinatário da Graph API (somente
+ *                               dígitos, com DDI, podendo conter o nono dígito
+ *                               brasileiro), EXCLUSIVO da homologação com o
+ *                               remetente autorizado. Só é aceito se
+ *                               corresponder ao MESMO telefone de
+ *                               META_AUTHORIZED_PHONE, admitindo única e
+ *                               exclusivamente a diferença do nono dígito
+ *                               (55 + DDD + 8 ou 9 dígitos). Divergência de DDD,
+ *                               prefixo ou tamanho → envio BLOQUEADO.
  *
  * Ciclo v0.0.19 (fila persistente meta_cycle_queue, processada por cron):
  *   1. POST valida assinatura → grava receipt (metadados) → dedup por wamid.
@@ -53,6 +62,22 @@
  * v0.0.21: o envio da resposta usa META_AUTHORIZED_PHONE (exclusivo da
  * homologação de um único remetente), validado por SHA-256 contra
  * META_AUTHORIZED_HASH e o hash do destinatário original antes de qualquer envio.
+ *
+ * v0.0.23: o remetente e o destinatário da Graph API passam a ser resolvidos
+ * em segredos SEPARADOS. O remetente continua META_AUTHORIZED_PHONE, com a
+ * validação tripla de SHA-256 (bater com META_AUTHORIZED_HASH e com o hash do
+ * destinatário da solicitação original, v0.0.21). O DESTINATÁRIO do envio passa
+ * a ser META_RECIPIENT_PHONE, se cadastrado — necessário porque o webhook da
+ * Meta pode reportar o remetente SEM o nono dígito, enquanto a allowlist "To"
+ * do painel da Meta usa o número COM o nono dígito (causa do 131030). O valor
+ * de META_RECIPIENT_PHONE só é aceito se corresponder ao MESMO telefone
+ * autorizado, admitindo única e exclusivamente a diferença controlada do nono
+ * dígito (formato BR: 55 + DDD(2) + subscriber de 8 ou 9 dígitos). Qualquer
+ * outra divergência (DDD, prefixo, tamanho) → envio bloqueado com motivo
+ * genérico, sem número em claro em log ou collection. Sem
+ * META_RECIPIENT_PHONE cadastrado, o comportamento é o da v0.0.22 (usa
+ * META_AUTHORIZED_PHONE). A operação multi-paciente futura exige
+ * armazenamento protegido de destinatários — comentário mantido de v0.0.21.
  *
  * Importante: cada handler roda em uma VM JSVM isolada — nenhuma função ou
  * variável de nível superior é compartilhada entre handlers; toda a lógica
@@ -506,6 +531,33 @@ cronAdd('meta_cycle_processor', '* * * * *', () => {
     return v
   }
 
+  // v0.0.23: compara dois números BR (55 + DDD(2) + subscriber de 8 ou 9
+  // dígitos) admitindo ÚNICA E EXCLUSIVAMENTE a diferença controlada do nono
+  // dígito: MESMO DDI+DDD e MESMO subscriber de 8 dígitos, com o 9 anteposto
+  // de um lado (5545991119445 ↔ 554591119445). Qualquer outra diferença
+  // (DDD distinto, prefixo distinto, tamanho incompatível, dígitos a mais ou
+  // a menos) → false. Inline no callback: hooks JSVM não compartilham
+  // funções de nível superior com o corpo do cron (regra do projeto).
+  const brPhoneMatchWithNinthDigit = (a, b) => {
+    if (a === b) return true
+    if (!/^\d{10,15}$/.test(a) || !/^\d{10,15}$/.test(b)) return false
+    const br = /^(55\d{2})(\d{8,9})$/
+    const ma = a.match(br)
+    const mb = b.match(br)
+    if (!ma || !mb) return false
+    if (ma[1] !== mb[1]) return false // DDI + DDD devem ser IGUAIS
+    let sa = ma[2]
+    let sb = mb[2]
+    if (sa.length === sb.length) return sa === sb
+    // comprimentos 8 e 9: o de 9 dígitos deve ser o de 8 com "9" anteposto
+    if (sa.length === 9 && sb.length === 8) {
+      const t = sa
+      sa = sb
+      sb = t
+    }
+    return sa.length === 8 && sb.length === 9 && sb.charAt(0) === '9' && sb.slice(1) === sa
+  }
+
   const webhookUrl = readSecret('DRCLINIC_WEBHOOK_URL')
   const webhookSecret = readSecret('DRCLINIC_WEBHOOK_SECRET')
   const accessToken = readSecret('META_ACCESS_TOKEN')
@@ -643,6 +695,50 @@ cronAdd('meta_cycle_processor', '* * * * *', () => {
       } else {
         waTo = authPhoneDigits
       }
+    }
+
+    // ── v0.0.23: SEPARAÇÃO remetente (validação) × destinatário (envio).
+    //    Se META_RECIPIENT_PHONE estiver cadastrado, ele substitui
+    //    META_AUTHORIZED_PHONE como "to" da Graph API — necessária porque o
+    //    webhook da Meta reporta o remetente SEM o nono dígito enquanto a
+    //    allowlist "To" do painel da Meta usa o número COM o nono dígito
+    //    (causa do 131030). A validação tripla do remetente acima fica
+    //    EXATAMENTE como está.
+    //    EXCLUSIVO da homologação com o remetente autorizado (comentário
+    //    também no META_AUTHORIZED_PHONE): a operação multi-paciente futura
+    //    exigirá armazenamento protegido dos destinatários, com controle de
+    //    acesso e expiração — este atalho de segredo único não deve ser usado
+    //    para ela.
+    //
+    //    REGRA EXATA DE ACEITAÇÃO do destinatário (v0.0.23): o valor de
+    //    META_RECIPIENT_PHONE (só dígitos, trim) é aceito SOMENTE se casar com
+    //    META_AUTHORIZED_PHONE em UMA destas comparações:
+    //      1. idêntico dígito a dígito; OU
+    //      2. diferença controlada do nono dígito brasileiro, no formato
+    //         55 + DDD(2) + subscriber, onde o subscriber de um lado tem 9 e do
+    //         outro 8 dígitos e o do 9º dígito é o de 8 dígitos com "9"
+    //         ANTEPONDO (5545991119445 ↔ 554591119445, MESMO DDD, MESMO
+    //         subscriber).
+    //    Qualquer outra diferença — DDD distinto, prefixo distinto, tamanho
+    //    incompatível, dígitos extras/ausentes — é RECUSADA e o envio é
+    //    BLOQUEADO com motivo genérico (sem número em claro), no mesmo padrão
+    //    do bloqueio por divergência de hash.
+    if (waTo !== '') {
+      const recipientRaw = readSecret('META_RECIPIENT_PHONE')
+      const recipientDigits = recipientRaw.replace(/\D/g, '')
+      if (recipientDigits !== '') {
+        const sameRecipient =
+          recipientDigits === waTo || brPhoneMatchWithNinthDigit(recipientDigits, waTo)
+        if (!sameRecipient) {
+          authBlockReason = 'bloqueado: destinatário diverge do telefone autorizado'
+        } else if (!/^\d{10,15}$/.test(recipientDigits)) {
+          authBlockReason = 'bloqueado: destinatário inválido'
+        } else {
+          waTo = recipientDigits
+        }
+      }
+      // Sem META_RECIPIENT_PHONE cadastrado (ou vazio): mantém waTo =
+      // META_AUTHORIZED_PHONE — comportamento idêntico ao da v0.0.22.
     }
 
     if (authBlockReason !== '') {
