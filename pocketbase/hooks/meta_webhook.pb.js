@@ -460,9 +460,9 @@ onRecordAfterUpdateSuccess((e) => {
 }, 'maestro_events')
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Cron (a cada 30s): processador da fila meta_cycle_queue + TTL de 24h.
+// Cron (a cada 1 minuto, v0.0.20): processador da fila meta_cycle_queue + TTL de 24h.
 // ─────────────────────────────────────────────────────────────────────────────
-cronAdd('meta_cycle_processor', '*/30 * * * *', () => {
+cronAdd('meta_cycle_processor', '* * * * *', () => {
   const MAX_ATTEMPTS = 5
 
   const readSecret = (name) => {
