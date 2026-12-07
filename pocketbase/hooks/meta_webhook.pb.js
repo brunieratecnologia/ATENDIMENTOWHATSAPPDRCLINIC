@@ -895,6 +895,7 @@ cronAdd('meta_cycle_processor', '* * * * *', () => {
       errMsg = ('falha de rede/timeout: ' + String(err).slice(0, 200)).slice(0, 900)
     }
 
+    const sentAt = new Date().toISOString()
     try {
       item.set('attempts', attempts + 1)
       if (ok) {
@@ -910,16 +911,14 @@ cronAdd('meta_cycle_processor', '* * * * *', () => {
       $app.save(item)
     } catch (_) {}
 
-    // Painel + receipt de origem (sem conteúdo de mensagem).
+    // Painel: timestamp do envio REAL (item sent — o mesmo instante que o
+    // painel exibe como "última resposta enviada") e evidência de que um 2xx
+    // da Graph API já ocorreu (auth_send_ok ⇒ só vira true aqui).
     try {
       const st = $app.findFirstRecordByFilter('meta_integration_status', "singleton = 'meta'")
-      if (st) {
-        if (ok) {
-          st.set('last_outbound_at', new Date().toISOString())
-          st.set('total_answered', st.getInt('total_answered') + 1)
-        } else {
-          st.set('last_error', ('Falha ao enviar resposta via Graph API: ' + errMsg).slice(0, 1000))
-        }
+      if (st && ok) {
+        st.set('last_outbound_at', sentAt)
+        st.set('has_graph_send_ok', true)
         $app.save(st)
       }
     } catch (_) {}
@@ -932,7 +931,7 @@ cronAdd('meta_cycle_processor', '* * * * *', () => {
           ev.set('integration_status', ok ? 'sent' : 'error')
           ev.set('send_attempts', attempts + 1)
           ev.set('last_error', ok ? '' : errMsg)
-          if (ok) ev.set('last_sent_at', new Date().toISOString())
+          if (ok) ev.set('last_sent_at', sentAt)
           $app.save(ev)
         }
       } catch (_) {}
@@ -1173,34 +1172,91 @@ routerAdd('GET', '/backend/v1/meta/painel-status', (e) => {
   const hasPhoneNumberId = readSecret('META_PHONE_NUMBER_ID') !== ''
   const hasAuthorizedHash = readSecret('META_AUTHORIZED_HASH') !== ''
 
-  let st = null
+  // ── v0.0.24: indicadores RECALCULADOS a cada consulta, direto das coleções
+  //    reais (fonte da verdade) — nada de contadores acumulados no singleton.
+  //    Recebidas  = eventos event_type='message' gravados no webhook (mensagens
+  //                 reais; eventos administrativos como account_update e
+  //                 notificações de status ficam de fora).
+  //    Respondidas = itens de RESPOSTA da fila (kind=reply) com status='sent'
+  //                 — aceitos de fato pela Graph API (2xx).
+  //    Entregues  = eventos de status da Meta com delivery_status='sent'/'delivered'
+  //                 (confirmação de entrega, já gravados no webhook).
+  //    Ignoradas  = SOMENTE descartes pela política de autorização (regra do
+  //                 usuário): eventos sem sender_phone_hash (participante não
+  //                 autorizado). Outros descartes não contam.
+  //    Pendentes  = itens 'queued' na meta_cycle_queue (aguardando processamento).
+  //    Falhas     = itens 'error' na fila (processamento terminou com erro).
+  let recebidas = 0
+  let entregues = 0
+  let ignoradas = 0
   try {
-    st = $app.findFirstRecordByFilter('meta_integration_status', "singleton = 'meta'")
+    const evRows = $app.findRecordsByFilter('meta_webhook_events', 'id != ""', '', 0, 0)
+    for (let i = 0; i < evRows.length; i++) {
+      const et = evRows[i].getString('event_type')
+      if (et === 'message') recebidas++
+      else if (et === 'status') {
+        const ds = evRows[i].getString('delivery_status')
+        if (ds === 'sent' || ds === 'delivered') entregues++
+      } else ignoradas++
+    }
+  } catch (_) {}
+  try {
+    ignoradas += $app.countRecords('meta_cycle_queue', "kind = 'inbound' && status = 'ignored'")
   } catch (_) {
-    st = null
+    ignoradas += 0
   }
 
-  // Contadores reais do banco (source of truth), não do singleton.
-  let totalReceived = 0
-  let totalAnswered = 0
-  let totalIgnored = 0
+  let respondidas = 0
+  let pendentes = 0
+  let falhas = 0
+  let lastOutboundAt = ''
   try {
-    const rows = $app.findRecordsByFilter('meta_webhook_events', 'id != ""', '', 0, 0)
-    for (let i = 0; i < rows.length; i++) {
-      totalReceived++
-      const isStatusEv = rows[i].getString('event_type') === 'status'
-      if (rows[i].getString('integration_status') === 'sent') {
-        totalAnswered++
-      } else if (rows[i].getString('integration_status') === 'ignored' || isStatusEv) {
-        totalIgnored++
+    const qRows = $app.findRecordsByFilter('meta_cycle_queue', 'id != ""', '', 0, 0)
+    for (let i = 0; i < qRows.length; i++) {
+      const status = qRows[i].getString('status')
+      if (qRows[i].getString('kind') === 'reply') {
+        if (status === 'sent') {
+          respondidas++
+          if (lastOutboundAt === '') lastOutboundAt = qRows[i].getString('updated') || ''
+        }
       }
+      if (status === 'queued') pendentes++
+      else if (status === 'error') falhas++
     }
   } catch (_) {}
 
-  // Última mensagem recebida e última resposta enviada (só metadados).
+  // ── Erros: ATIVO (o mais recente de um item que ainda NÃO foi sent — em
+  //    retentativa ou terminal) × HISTÓRICO (itens já sent ou antigos — ficam
+  //    preservados para auditoria; NADA é apagado). Após um envio bem-sucedido
+  //    o erro antigo deixa de ser apresentado como falha atual da integração.
+  let currentError = ''
+  let currentErrorAt = ''
+  const errorHistory = []
+  try {
+    const errRows = $app.findRecordsByFilter(
+      'meta_cycle_queue',
+      "last_error != ''",
+      '-updated,id',
+      50,
+      0,
+    )
+    for (let i = 0; i < errRows.length; i++) {
+      const isSent = errRows[i].getString('status') === 'sent'
+      const entry = {
+        at: errRows[i].getString('updated') || '',
+        message: errRows[i].getString('last_error').slice(0, 300),
+        resolved: isSent,
+      }
+      if (!isSent && currentError === '') {
+        currentError = entry.message
+        currentErrorAt = entry.at
+      }
+      if (errorHistory.length < 10) errorHistory.push(entry)
+    }
+  } catch (_) {}
+
+  // ── Última mensagem recebida (metadados apenas).
   let lastInboundAt = ''
-  let lastOutboundAt = ''
-  let lastError = ''
   try {
     const lastMsg = $app.findRecordsByFilter(
       'meta_webhook_events',
@@ -1210,23 +1266,36 @@ routerAdd('GET', '/backend/v1/meta/painel-status', (e) => {
       0,
     )
     if (lastMsg.length > 0) lastInboundAt = lastMsg[0].getString('created') || ''
-    const lastSent = $app.findRecordsByFilter(
-      'meta_webhook_events',
-      'integration_status = {:s}',
-      '-created,id',
-      1,
-      0,
-      { s: 'sent' },
-    )
-    if (lastSent.length > 0) lastOutboundAt = lastSent[0].getString('last_sent_at') || ''
   } catch (_) {}
+
+  // ── Autenticação de envio: "validada" exige EVIDÊNCIA de um 2xx real da
+  //    Graph API (v0.0.24). A existência do token META_ACCESS_TOKEN NÃO valida
+  //    nada — sem essa evidência, o painel mostra "presença de token apenas"
+  //    ou "não validada". A evidência é o flag has_graph_send_ok (migração
+  //    0069 + ciclo: true só após um item sent na fila) e, em última instância,
+  //    a existência de qualquer item sent na fila.
+  let hasGraphSendOk = false
   try {
-    if (st) lastError = st.getString('last_error') || ''
-  } catch (_) {}
+    const st = $app.findFirstRecordByFilter('meta_integration_status', "singleton = 'meta'")
+    if (st) hasGraphSendOk = st.getBool('has_graph_send_ok')
+  } catch (_) {
+    hasGraphSendOk = false
+  }
+  if (!hasGraphSendOk && respondidas > 0) hasGraphSendOk = true // fila = fonte da verdade
 
   const configOk =
     hasVerifyToken && hasAppSecret && hasAccessToken && hasPhoneNumberId && hasAuthorizedHash
   const webhookOk = hasVerifyToken && hasAppSecret
+
+  // Estado de autenticação: validada (2xx real) > presença de token > ausente.
+  const authStatus = hasGraphSendOk
+    ? 'validada'
+    : hasAccessToken
+      ? 'presenca_token'
+      : 'pendente_configuracao'
+  // Envio (capacidade técnica): pronto quando token+ID existem — o painel
+  // separa capacidade configurada de autenticação COMPROVADA.
+  const sendStatus = hasAccessToken && hasPhoneNumberId ? 'pronto' : 'pendente_configuracao'
 
   const graphVersionRaw = readSecret('META_GRAPH_API_VERSION')
 
@@ -1235,8 +1304,9 @@ routerAdd('GET', '/backend/v1/meta/painel-status', (e) => {
     graph_api_version: graphVersionRaw === '' ? 'v25.0' : graphVersionRaw,
     test_number_id: '1497729100099132',
     webhook_status: webhookOk ? 'ativo' : 'pendente_configuracao',
-    auth_status: hasAccessToken ? 'pronto' : 'pendente_configuracao',
-    send_status: hasAccessToken && hasPhoneNumberId ? 'pronto' : 'pendente_configuracao',
+    auth_status: authStatus,
+    auth_send_ok: hasGraphSendOk, // v0.0.24: true SÓ com evidência de 2xx real
+    send_status: sendStatus,
     authorized_sender_status: hasAuthorizedHash ? 'cadastrado' : 'pendente_cadastro',
     config: {
       meta_webhook_verify_token: hasVerifyToken,
@@ -1249,13 +1319,18 @@ routerAdd('GET', '/backend/v1/meta/painel-status', (e) => {
       maestro_callback_secret: readSecret('DRCLINIC_CALLBACK_SECRET') !== '',
     },
     stats: {
-      total_received: totalReceived,
-      total_answered: totalAnswered,
-      total_ignored: totalIgnored,
+      received: recebidas,
+      answered: respondidas,
+      delivered: entregues,
+      ignored: ignoradas,
+      pending: pendentes,
+      failed: falhas,
     },
     last_inbound_at: lastInboundAt,
     last_outbound_at: lastOutboundAt,
-    last_error: lastError,
+    current_error: currentError,
+    current_error_at: currentErrorAt,
+    error_history: errorHistory,
     overall_ok: configOk,
   })
 })

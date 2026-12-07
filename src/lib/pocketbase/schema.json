@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-07T02:19:15.533Z",
+  "generatedAt": "2026-12-07T02:37:13.618Z",
   "collections": [
     {
       "name": "users",
@@ -1711,6 +1711,12 @@
           "required": false,
           "system": false,
           "autodateTriggers": ["onCreate", "onUpdate"]
+        },
+        {
+          "name": "has_graph_send_ok",
+          "type": "bool",
+          "required": false,
+          "system": false
         }
       ],
       "indexes": [
