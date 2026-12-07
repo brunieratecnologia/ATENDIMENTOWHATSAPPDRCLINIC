@@ -1,6 +1,6 @@
 /// <reference path="../pb_data/types.d.ts" />
 /**
- * Endpoint receptor da Cloud API oficial da Meta (WhatsApp) — v0.0.19.
+ * Endpoint receptor da Cloud API oficial da Meta (WhatsApp) — v0.0.22.
  *
  * Rotas:
  *   GET  /backend/v1/meta/webhook       → handshake: hub.mode=subscribe + hub.verify_token + hub.challenge
@@ -28,8 +28,27 @@
  *      o conversation_id do ciclo.
  *   6. Cron: responde ao remetente via Graph API (POST /{phone_number_id}/
  *      messages) e SÓ marca sent após 2xx (nunca confirma sem sucesso);
- *      falha → volta a queued com attempts++ (máx. 5), com backoff.
+ *      falha → volta a queued com attempts++ (máx. 5), com backoff — exceto
+ *      em ERRO PERMANENTE da Meta, que marca error sem retentativa (v0.0.22).
  *   7. TTL: texto da fila (mensagem e resposta) apagado 24h após created.
+ *
+ * v0.0.22 — diagnóstico do erro da Graph API:
+ *   Na falha de envio, a resposta JSON da Meta é lida com segurança e apenas
+ *   estes campos são extraídos: http_status, error.code, error.error_subcode,
+ *   error.type, error.message (SANITIZADO — vê abaixo) e error.fbtrace_id.
+ *   Nada mais do corpo é registrado; nenhum texto de mensagem, número de
+ *   telefone ou token vai para log, collection ou painel. O last_error do
+ *   painel /painel-meta passa a mostrar o código específico (ex. 131030) em
+ *   vez de apenas "HTTP 400". Erros PERMANENTES da Meta (131030, 131026, 190,
+ *   payload inválido etc.) marcam o item como error SEM retentativa; erros
+ *   TEMPORÁRIOS (131048/131056 rate limit, 500/503, timeouts) mantêm o
+ *   backoff existente. Itens já em error não são reenviados (o cron só pega
+ *   status = 'queued').
+ *
+ * Sanitização da error.message da Meta: o texto vem da PRÓPRIA META e é
+ * mantido apenas até 300 caracteres, com sequências de 11+ dígitos (possíveis
+ * telefones) e padrões de token (Bearer, access_token=, EAAG… de 100+ chars)
+ * substituídos por "[redigido]". Nenhum dado da nossa mensagem é incluído.
  *
  * v0.0.21: o envio da resposta usa META_AUTHORIZED_PHONE (exclusivo da
  * homologação de um único remetente), validado por SHA-256 contra
@@ -426,7 +445,7 @@ onRecordAfterUpdateSuccess((e) => {
         'payload',
         JSON.stringify({
           to: 'HASH:' + senderHash,
-          text: replyText,
+          reply_text: replyText,
           wamid: srcWamid,
           request_id: requestId,
         }),
@@ -571,7 +590,11 @@ cronAdd('meta_cycle_processor', '* * * * *', () => {
     } catch (_) {
       payload = null
     }
-    const text = payload && typeof payload === 'object' ? String(payload.text || '') : ''
+    // v0.0.22: o texto da resposta foi renomeado para 'reply_text' no payload da
+    // fila (kind=reply), para não confundir com o campo 'text' de um item
+    // inbound. Aceita também 'text' para itens antigos ainda na fila.
+    const text =
+      payload && typeof payload === 'object' ? String(payload.reply_text || payload.text || '') : ''
     const hashRef = payload && typeof payload === 'object' ? String(payload.to || '') : ''
     const srcWamid = payload && typeof payload === 'object' ? String(payload.wamid || '') : ''
     const requestId = payload && typeof payload === 'object' ? String(payload.request_id || '') : ''
@@ -659,8 +682,24 @@ cronAdd('meta_cycle_processor', '* * * * *', () => {
       if (Date.now() - updatedMs < attempts * 60000) continue
     }
 
+    // ── Formato do payload (conclusão da verificação, v0.0.22):
+    //    POST https://graph.facebook.com/{graphVersion}/{phoneNumberId}/messages
+    //    Authorization: Bearer <token>
+    //    Body: {
+    //      "messaging_product": "whatsapp",
+    //      "recipient_type": "individual",
+    //      "to": "<somente dígitos, com DDI (formato waTo, já validado /\d{10,15}/)>",
+    //      "type": "text",
+    //      "text": { "preview_url": false, "body": "<texto>" }
+    //    }
+    //    Este é EXATAMENTE o formato da Cloud API v25.0 (docs oficiais da Meta:
+    //    endpoint /PHONE_NUMBER_ID/messages, messaging_product obrigatório,
+    //    recipient_type "individual" padrão, objeto text{preview_url, body}).
+    //    Nenhuma correção de estrutura era necessária — o 400 observado vinha do
+    //    conteúdo (destinatário/permissions), não do formato.
     let ok = false
     let errMsg = ''
+    let permanent = false
     try {
       const res = $http.send({
         url: 'https://graph.facebook.com/' + graphVersion + '/' + phoneNumberId + '/messages',
@@ -679,9 +718,85 @@ cronAdd('meta_cycle_processor', '* * * * *', () => {
         timeout: 15,
       })
       ok = res.statusCode >= 200 && res.statusCode <= 299
-      if (!ok) errMsg = 'HTTP ' + res.statusCode
+      if (!ok) {
+        // ── v0.0.22: diagnóstico SEGURO do erro da Meta.
+        //    Lê a resposta JSON da Meta e extrai APENAS os campos de
+        //    diagnóstico listados; nada do corpo completo, nem texto de
+        //    mensagem, número de telefone ou token é registrado. O único texto
+        //    livre vem da PRÓPRIA META (error.message) e é sanitizado: cortado
+        //    em 300 chars, com possíveis telefones (11+ dígitos) e padrões de
+        //    token (Bearer, access_token=, EAAG… de 100+ chars) redigidos.
+        const httpStatus = res.statusCode
+        let errCode = 0
+        let errSubcode = 0
+        let errType = ''
+        let errMessage = ''
+        let fbtraceId = ''
+        try {
+          const body = res.json // $http.send já parseia JSON
+          const errObj =
+            body && typeof body === 'object' && body.error && typeof body.error === 'object'
+              ? body.error
+              : null
+          if (errObj) {
+            errCode = typeof errObj.code === 'number' ? errObj.code : Number(errObj.code) || 0
+            errSubcode =
+              typeof errObj.error_subcode === 'number'
+                ? errObj.error_subcode
+                : Number(errObj.error_subcode) || 0
+            errType = typeof errObj.type === 'string' ? errObj.type.slice(0, 100) : ''
+            const rawMsg = typeof errObj.message === 'string' ? errObj.message : ''
+            // Sanitização: telefones (11+ dígitos isolados ou dentro do texto) e tokens.
+            errMessage = rawMsg
+              .replace(/\d{11,}/g, '[redigido]')
+              .replace(/\b(Bearer|access_token=)\s*[A-Za-z0-9._\-]{10,}/gi, '$1[redigido]')
+              .replace(/\bEAAG[A-Za-z0-9._\-]{100,}\b/g, '[redigido]')
+              .slice(0, 300)
+          }
+          fbtraceId =
+            body && typeof body === 'object' && typeof body.error === 'object'
+              ? String(body.error.fbtrace_id || '').slice(0, 100)
+              : ''
+        } catch (_) {
+          // resposta não-JSON ou indisponível: fica só o HTTP status
+        }
+
+        // Classificação: PERMANENTE (não retentar) vs TEMPORÁRIO (backoff).
+        //   Permanentes: destinatário fora da allowlist (131030), destinatário
+        //   sem WhatsApp/inválido (131026), token/autenticação (190, 102,
+        //   10-not_authorized), parâmetro/payload inválido (100), janela de 24h
+        //   expirada (131047), permissão (200).
+        //   Temporários: rate limit (131048, 131056), 408/429/500/503/504,
+        //   timeouts e qualquer código não mapeado (default = retentar).
+        const PERMANENT_CODES = [131030, 131026, 131047, 190, 102, 10, 100, 200]
+        const TEMPORARY_CODES = [131048, 131056]
+        let cls = 'temporary'
+        if (httpStatus >= 500) cls = 'temporary'
+        else if (httpStatus === 400 || httpStatus === 401 || httpStatus === 403) {
+          if (PERMANENT_CODES.indexOf(errCode) !== -1) cls = 'permanent'
+          else if (TEMPORARY_CODES.indexOf(errCode) !== -1) cls = 'temporary'
+          else cls = 'permanent' // 400 de payload é permanente; default seguro p/ 4xx
+        } else if (httpStatus === 408 || httpStatus === 429) cls = 'temporary'
+        else if (httpStatus >= 400 && httpStatus < 500) cls = 'permanent'
+
+        const parts = []
+        parts.push('HTTP ' + httpStatus)
+        if (errCode !== 0) parts.push('error.code=' + errCode)
+        if (errSubcode !== 0) parts.push('error_subcode=' + errSubcode)
+        if (errType !== '') parts.push('error.type=' + errType)
+        if (fbtraceId !== '') parts.push('fbtrace_id=' + fbtraceId)
+        if (errMessage !== '') parts.push('msg=' + errMessage)
+        errMsg = (
+          'erro da Meta [' +
+          parts.join('; ') +
+          '] (permanente=' +
+          (cls === 'permanent') +
+          ')'
+        ).slice(0, 900)
+        permanent = cls === 'permanent'
+      }
     } catch (err) {
-      errMsg = String(err).slice(0, 300)
+      errMsg = ('falha de rede/timeout: ' + String(err).slice(0, 200)).slice(0, 900)
     }
 
     try {
@@ -689,8 +804,11 @@ cronAdd('meta_cycle_processor', '* * * * *', () => {
       if (ok) {
         item.set('status', 'sent')
         item.set('last_error', '')
+      } else if (permanent) {
+        item.set('status', 'error') // erro permanente: SEM retentativa
+        item.set('last_error', errMsg)
       } else {
-        item.set('status', 'queued') // retentativa com backoff
+        item.set('status', 'queued') // retentativa com backoff (erro temporário)
         item.set('last_error', errMsg)
       }
       $app.save(item)
