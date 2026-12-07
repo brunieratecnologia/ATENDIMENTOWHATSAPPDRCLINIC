@@ -373,9 +373,19 @@ routerAdd('POST', '/backend/v1/meta/webhook', (e) => {
     return e.json(200, { received: true, stored: true, processed: false, authorized: false })
   }
 
-  // 8) Mensagem de texto do AUTORIZADO → enfileira para processamento
-  //    assíncrono. O texto só existe na memória deste handler e no registro da
-  //    fila (que o TTL apaga em 24h) — JAMAIS em log/receipt/resposta HTTP.
+  // 8) Mensagem de texto do AUTORIZADO → enfileira e ENCAMINHA IMEDIATAMENTE ao
+  //    Maestro (v0.0.25a), no mesmo request — sem esperar a próxima rodada do
+  //    cron de 1 minuto, que permanece EXCLUSIVAMENTE como recuperação,
+  //    contingência e retentativas (item 5 do pedido).
+  //    LIMITAÇÃO DA JSVM (documentada): o runtime do PocketBase (goja) não tem
+  //    timers nem goroutines expostas a hooks — não existe disparo assíncrono
+  //    verdadeiro PÓS-resposta. A alternativa segura é processar inline aqui:
+  //    o envio ao Maestro é uma chamada de ACK (o Maestro responde rápido; a
+  //    resposta de verdade volta depois pelo /maestro/callback), então o
+  //    webhook NÃO bloqueia esperando o ciclo completo do Maestro — devolve
+  //    200 à Meta em seguidos, com timeout curto de segurança.
+  //    O texto só existe na memória deste handler e no registro da fila (que o
+  //    TTL apaga em 24h) — JAMAIS em log/receipt/resposta HTTP.
   try {
     const queueCol = $app.findCollectionByNameOrId('meta_cycle_queue')
     const item = new Record(queueCol)
@@ -386,6 +396,188 @@ routerAdd('POST', '/backend/v1/meta/webhook', (e) => {
     item.set('status', 'queued')
     item.set('attempts', 0)
     $app.save(item)
+
+    // ── v0.0.25a — disparo imediato (etapa enfileirado → encaminhado).
+    //    Claim atômico: UPDATE condicional status='queued' (e sem ticket) →
+    //    grava o ticket deste corredor. O SQLite serializa o UPDATE: se dois
+    //    corredores (webhook e cron) disputarem, exatamente um vê o próprio
+    //    ticket de volta e processa; o outro desiste (idempotência, item 6).
+    const tEnq = Date.now()
+    const myTicket = 'web' + Date.now() + '_' + Math.floor(Math.random() * 100000)
+    let claimed = null
+    try {
+      $app
+        .db()
+        .newQuery(
+          "UPDATE meta_cycle_queue SET claim_ticket = {:t}, updated = {:u} WHERE id = {:id} AND status = 'queued' AND (claim_ticket IS NULL OR claim_ticket = '')",
+        )
+        .bind({ t: myTicket, u: nowIso.replace('T', ' '), id: item.id })
+        .execute()
+      claimed = $app.findRecordById('meta_cycle_queue', item.id)
+    } catch (_) {
+      claimed = null
+    }
+
+    if (claimed && claimed.getString('claim_ticket') === myTicket) {
+      // Segredos do Maestro lidos inline (callbacks JSVM não compartilham
+      // escopo com o topo do arquivo — regra do projeto).
+      let webhookUrl = ''
+      let webhookSecret = ''
+      try {
+        webhookUrl = $secrets.get('DRCLINIC_WEBHOOK_URL') || ''
+      } catch (_) {
+        webhookUrl = ''
+      }
+      if (webhookUrl === '') {
+        try {
+          webhookUrl = $os.getenv('DRCLINIC_WEBHOOK_URL') || ''
+        } catch (_) {
+          webhookUrl = ''
+        }
+      }
+      try {
+        webhookSecret = $secrets.get('DRCLINIC_WEBHOOK_SECRET') || ''
+      } catch (_) {
+        webhookSecret = ''
+      }
+      if (webhookSecret === '') {
+        try {
+          webhookSecret = $os.getenv('DRCLINIC_WEBHOOK_SECRET') || ''
+        } catch (_) {
+          webhookSecret = ''
+        }
+      }
+
+      if (webhookUrl !== '' && webhookSecret !== '') {
+        // conversation_id ESTÁVEL por remetente (derivado do hash) e request_id
+        // único — idênticos ao fluxo do cron.
+        const convId = 'conv_meta_' + senderPhoneHash.slice(0, 24)
+        const reqId =
+          'req_meta_' +
+          senderPhoneHash.slice(0, 8) +
+          '_' +
+          Date.now() +
+          '_' +
+          Math.floor(Math.random() * 100000)
+
+        // Estado da conversa: último devolvido pelo Maestro para esta conversa.
+        let convState = null
+        try {
+          const rows = $app.findRecordsByFilter(
+            'maestro_events',
+            'conversation_id = {:c} && status = {:s}',
+            '-created,id',
+            1,
+            0,
+            { c: convId, s: 'completed' },
+          )
+          if (rows.length > 0) {
+            const raw = rows[0].getString('conversation_state')
+            if (raw !== '') {
+              try {
+                const parsed = JSON.parse(raw)
+                if (parsed && typeof parsed === 'object' && !Array.isArray(parsed))
+                  convState = parsed
+              } catch (_) {}
+            }
+          }
+        } catch (_) {}
+
+        let okFwd = false
+        let errFwd = ''
+        try {
+          const res = $http.send({
+            url: webhookUrl,
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Webhook-Secret': webhookSecret,
+            },
+            body: JSON.stringify({
+              request_id: reqId,
+              conversation_id: convId,
+              patient: {
+                name: '', // extraído do texto pelo hook do Maestro (v0.0.14)
+                phone: 'anon-' + senderPhoneHash.slice(0, 12),
+                is_fictitious: true,
+              },
+              message: { text: firstMessageText, received_at: nowIso },
+              conversation_state:
+                convState !== null
+                  ? convState
+                  : { stage: 'novo_contato', modality: 'consulta', proposed_slot: null },
+            }),
+            timeout: 10,
+          })
+          okFwd = res.statusCode >= 200 && res.statusCode <= 299
+          if (!okFwd) errFwd = 'HTTP ' + res.statusCode
+        } catch (err) {
+          errFwd = String(err).slice(0, 300)
+        }
+
+        // Fim do claim: estado final gravado e ticket liberado — o cron só
+        // retoma se o status voltar a 'queued' (falha temporária).
+        try {
+          claimed.set('attempts', 1)
+          if (okFwd) {
+            claimed.set('status', 'forwarded')
+            claimed.set(
+              'payload',
+              JSON.stringify({
+                text: firstMessageText,
+                wa_to: '',
+                received_at: nowIso,
+                conversation_id: convId,
+              }),
+            )
+            claimed.set('last_error', '')
+          } else {
+            claimed.set('status', 'queued') // o cron de recuperação tenta de novo
+            claimed.set('last_error', errFwd)
+          }
+          claimed.set('claim_ticket', '')
+          $app.save(claimed)
+        } catch (_) {}
+
+        if (okFwd) {
+          // Rastreio do ciclo (o callback fecha este registro).
+          try {
+            const col = $app.findCollectionByNameOrId('maestro_events')
+            const rec = new Record(col)
+            rec.set('request_id', reqId)
+            rec.set('conversation_id', convId)
+            rec.set('patient_key', 'META')
+            rec.set('message', firstMessageText)
+            rec.set('status', 'processing')
+            $app.save(rec)
+          } catch (err) {
+            console.error(
+              '[meta/webhook][imediato] falha ao gravar maestro_events',
+              JSON.stringify({ err: String(err) }),
+            )
+          }
+        } else {
+          try {
+            const st = $app.findFirstRecordByFilter('meta_integration_status', "singleton = 'meta'")
+            if (st) {
+              st.set('last_error', ('Falha ao encaminhar ao Maestro: ' + errFwd).slice(0, 1000))
+              $app.save(st)
+            }
+          } catch (_) {}
+        }
+
+        // Métrica da etapa (sem telefone, sem texto, sem token).
+        console.log(
+          '[meta/cycle][metrica] ' +
+            JSON.stringify({
+              etapa: 'enfileirado_encaminhado',
+              disparo: 'imediato',
+              ok: okFwd,
+              ms: Date.now() - tEnq,
+            }),
+        )
+      }
+    }
   } catch (err) {
     console.error(
       '[meta/webhook][POST] falha ao enfileirar (500)',
@@ -496,6 +688,309 @@ onRecordAfterUpdateSuccess((e) => {
         '[meta/cycle] resposta do maestro enfileirada',
         JSON.stringify({ request_id: requestId, conversation_id: conversationId }),
       )
+
+      // ── v0.0.25a — disparo imediato do ENVIO (etapa callback → Graph API):
+      //    este hook roda logo após a gravação do callback do Maestro, então a
+      //    resposta é enviada pela Graph API AGORA, em segundos, sem esperar o
+      //    cron de 1 minuto (que permanece apenas como recuperação/retentativa).
+      //    Claim atômico pelo ticket: se o cron já reclamou o item, este
+      //    disparo desiste (nada é enviado duas vezes).
+      const tCb = Date.now()
+      const sendTicket = 'cb' + Date.now() + '_' + Math.floor(Math.random() * 100000)
+      let sendItem = null
+      try {
+        $app
+          .db()
+          .newQuery(
+            "UPDATE meta_cycle_queue SET claim_ticket = {:t}, updated = {:u} WHERE id = {:id} AND status = 'queued' AND (claim_ticket IS NULL OR claim_ticket = '')",
+          )
+          .bind({
+            t: sendTicket,
+            u: new Date().toISOString().replace('T', ' '),
+            id: item.id,
+          })
+          .execute()
+        sendItem = $app.findRecordById('meta_cycle_queue', item.id)
+      } catch (_) {
+        sendItem = null
+      }
+
+      if (sendItem && sendItem.getString('claim_ticket') === sendTicket) {
+        // Segredos de envio lidos inline (escopo do record hook).
+        const readSecret = (name) => {
+          let v = ''
+          try {
+            v = $secrets.get(name) || ''
+          } catch (_) {
+            v = ''
+          }
+          if (v === '') {
+            try {
+              v = $os.getenv(name) || ''
+            } catch (_) {
+              v = ''
+            }
+          }
+          return v
+        }
+
+        // Mesma regra do nono dígito do cron (v0.0.23) — inline.
+        const brPhoneMatchWithNinthDigit = (a, b) => {
+          if (a === b) return true
+          if (!/^\d{10,15}$/.test(a) || !/^\d{10,15}$/.test(b)) return false
+          const br = /^(55\d{2})(\d{8,9})$/
+          const ma = a.match(br)
+          const mb = b.match(br)
+          if (!ma || !mb) return false
+          if (ma[1] !== mb[1]) return false
+          let sa = ma[2]
+          let sb = mb[2]
+          if (sa.length === sb.length) return sa === sb
+          if (sa.length === 9 && sb.length === 8) {
+            const t2 = sa
+            sa = sb
+            sb = t2
+          }
+          return sa.length === 8 && sb.length === 9 && sb.charAt(0) === '9' && sb.slice(1) === sa
+        }
+
+        const accessToken = readSecret('META_ACCESS_TOKEN')
+        const phoneNumberId = readSecret('META_PHONE_NUMBER_ID')
+        const graphVersion = readSecret('META_GRAPH_API_VERSION') || 'v25.0'
+
+        if (accessToken !== '' && phoneNumberId !== '') {
+          // Validação tripla do remetente (idêntica ao cron, v0.0.21/23):
+          // META_AUTHORIZED_PHONE casando com META_AUTHORIZED_HASH e com o
+          // destinatário da solicitação original — nada do número em claro.
+          let waTo = ''
+          let authBlockReason = ''
+          const authPhoneDigits = readSecret('META_AUTHORIZED_PHONE').replace(/\D/g, '')
+          const authHashCfg = readSecret('META_AUTHORIZED_HASH').trim().toLowerCase()
+          const hashRef = String((typeof payloadItemTo !== 'undefined' && payloadItemTo) || '')
+          const destHash = hashRef.startsWith('HASH:') ? hashRef.slice(5) : ''
+          let origHash = ''
+          if (srcWamid !== '') {
+            try {
+              const orig = $app.findFirstRecordByFilter(
+                'meta_cycle_queue',
+                "kind = 'inbound' && wamid = {:w}",
+                { w: srcWamid },
+              )
+              if (orig) origHash = orig.getString('sender_phone_hash')
+            } catch (_) {
+              origHash = ''
+            }
+          }
+          if (authPhoneDigits === '' || authHashCfg === '') {
+            authBlockReason = 'remetente autorizado não configurado (META_AUTHORIZED_PHONE/HASH)'
+          } else if (!/^\d{10,15}$/.test(authPhoneDigits)) {
+            authBlockReason = 'bloqueado: META_AUTHORIZED_PHONE inválido'
+          } else {
+            const phoneHash = $security.sha256(authPhoneDigits)
+            if (phoneHash !== authHashCfg) {
+              authBlockReason = 'bloqueado: segredo diverge de META_AUTHORIZED_HASH'
+            } else if (destHash === '' || destHash !== origHash) {
+              authBlockReason = 'bloqueado: destinatário diverge da solicitação original'
+            } else if (phoneHash !== destHash) {
+              authBlockReason = 'bloqueado: destinatário diverge do hash autorizado'
+            } else {
+              waTo = authPhoneDigits
+            }
+          }
+          if (waTo !== '') {
+            const recipientRaw = readSecret('META_RECIPIENT_PHONE')
+            const recipientDigits = recipientRaw.replace(/\D/g, '')
+            if (recipientDigits !== '') {
+              const sameRecipient =
+                recipientDigits === waTo || brPhoneMatchWithNinthDigit(recipientDigits, waTo)
+              if (!sameRecipient) {
+                authBlockReason = 'bloqueado: destinatário diverge do telefone autorizado'
+              } else if (!/^\d{10,15}$/.test(recipientDigits)) {
+                authBlockReason = 'bloqueado: destinatário inválido'
+              } else {
+                waTo = recipientDigits
+              }
+            }
+          }
+
+          if (authBlockReason !== '') {
+            console.error(
+              '[meta/cycle][imediato] envio bloqueado por autorização',
+              JSON.stringify({ reason: authBlockReason, request_id: requestId }),
+            )
+            try {
+              sendItem.set('status', 'error')
+              sendItem.set('last_error', authBlockReason)
+              sendItem.set('claim_ticket', '')
+              $app.save(sendItem)
+            } catch (_) {}
+            try {
+              const st = $app.findFirstRecordByFilter(
+                'meta_integration_status',
+                "singleton = 'meta'",
+              )
+              if (st) {
+                st.set(
+                  'last_error',
+                  ('Envio de resposta bloqueado: ' + authBlockReason).slice(0, 1000),
+                )
+                $app.save(st)
+              }
+            } catch (_) {}
+          } else {
+            let okSend = false
+            let errMsg = ''
+            let permanent = false
+            const tSend = Date.now()
+            try {
+              const res = $http.send({
+                url:
+                  'https://graph.facebook.com/' + graphVersion + '/' + phoneNumberId + '/messages',
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  Authorization: 'Bearer ' + accessToken,
+                },
+                body: JSON.stringify({
+                  messaging_product: 'whatsapp',
+                  recipient_type: 'individual',
+                  to: waTo,
+                  type: 'text',
+                  text: { preview_url: false, body: replyText },
+                }),
+                timeout: 15,
+              })
+              okSend = res.statusCode >= 200 && res.statusCode <= 299
+              if (!okSend) {
+                // Mesmo diagnóstico SEGURO do cron (v0.0.22): só campos de
+                // diagnóstico da Meta, sanitizados; nunca corpo completo.
+                const httpStatus = res.statusCode
+                let errCode = 0
+                let errSubcode = 0
+                let errType = ''
+                let errMessage = ''
+                let fbtraceId = ''
+                try {
+                  const body = res.json
+                  const errObj =
+                    body && typeof body === 'object' && body.error && typeof body.error === 'object'
+                      ? body.error
+                      : null
+                  if (errObj) {
+                    errCode =
+                      typeof errObj.code === 'number' ? errObj.code : Number(errObj.code) || 0
+                    errSubcode =
+                      typeof errObj.error_subcode === 'number'
+                        ? errObj.error_subcode
+                        : Number(errObj.error_subcode) || 0
+                    errType = typeof errObj.type === 'string' ? errObj.type.slice(0, 100) : ''
+                    const rawMsg = typeof errObj.message === 'string' ? errObj.message : ''
+                    errMessage = rawMsg
+                      .replace(/\d{11,}/g, '[redigido]')
+                      .replace(/\b(Bearer|access_token=)\s*[A-Za-z0-9._\-]{10,}/gi, '$1[redigido]')
+                      .replace(/\bEAAG[A-Za-z0-9._\-]{100,}\b/g, '[redigido]')
+                      .slice(0, 300)
+                  }
+                  fbtraceId =
+                    body && typeof body === 'object' && typeof body.error === 'object'
+                      ? String(body.error.fbtrace_id || '').slice(0, 100)
+                      : ''
+                } catch (_) {}
+
+                const PERMANENT_CODES = [131030, 131026, 131047, 190, 102, 10, 100, 200]
+                const TEMPORARY_CODES = [131048, 131056]
+                let cls = 'temporary'
+                if (httpStatus >= 500) cls = 'temporary'
+                else if (httpStatus === 400 || httpStatus === 401 || httpStatus === 403) {
+                  if (PERMANENT_CODES.indexOf(errCode) !== -1) cls = 'permanent'
+                  else if (TEMPORARY_CODES.indexOf(errCode) !== -1) cls = 'temporary'
+                  else cls = 'permanent'
+                } else if (httpStatus === 408 || httpStatus === 429) cls = 'temporary'
+                else if (httpStatus >= 400 && httpStatus < 500) cls = 'permanent'
+
+                const parts = []
+                parts.push('HTTP ' + httpStatus)
+                if (errCode !== 0) parts.push('error.code=' + errCode)
+                if (errSubcode !== 0) parts.push('error_subcode=' + errSubcode)
+                if (errType !== '') parts.push('error.type=' + errType)
+                if (fbtraceId !== '') parts.push('fbtrace_id=' + fbtraceId)
+                if (errMessage !== '') parts.push('msg=' + errMessage)
+                errMsg = (
+                  'erro da Meta [' +
+                  parts.join('; ') +
+                  '] (permanente=' +
+                  (cls === 'permanent') +
+                  ')'
+                ).slice(0, 900)
+                permanent = cls === 'permanent'
+              }
+            } catch (err) {
+              errMsg = ('falha de rede/timeout: ' + String(err).slice(0, 200)).slice(0, 900)
+            }
+
+            const sentAt = new Date().toISOString()
+            try {
+              sendItem.set('attempts', 1)
+              if (okSend) {
+                sendItem.set('status', 'sent')
+                sendItem.set('last_error', '')
+              } else if (permanent) {
+                sendItem.set('status', 'error')
+                sendItem.set('last_error', errMsg)
+              } else {
+                sendItem.set('status', 'queued') // o cron de recuperação retenta
+                sendItem.set('last_error', errMsg)
+              }
+              sendItem.set('claim_ticket', '')
+              $app.save(sendItem)
+            } catch (_) {}
+
+            try {
+              const st = $app.findFirstRecordByFilter(
+                'meta_integration_status',
+                "singleton = 'meta'",
+              )
+              if (st && okSend) {
+                st.set('last_outbound_at', sentAt)
+                st.set('has_graph_send_ok', true)
+                $app.save(st)
+              }
+            } catch (_) {}
+            if (srcWamid !== '') {
+              try {
+                const ev = $app.findFirstRecordByFilter('meta_webhook_events', 'wamid = {:w}', {
+                  w: srcWamid,
+                })
+                if (ev) {
+                  ev.set('integration_status', okSend ? 'sent' : 'error')
+                  ev.set('send_attempts', 1)
+                  ev.set('last_error', okSend ? '' : errMsg)
+                  if (okSend) ev.set('last_sent_at', sentAt)
+                  $app.save(ev)
+                }
+              } catch (_) {}
+            }
+
+            // Métrica da etapa (sem telefone, sem texto, sem token).
+            console.log(
+              '[meta/cycle][metrica] ' +
+                JSON.stringify({
+                  etapa: 'callback_envio',
+                  disparo: 'imediato',
+                  ok: okSend,
+                  ms: Date.now() - tSend,
+                  ciclo_ms: Date.now() - tCb,
+                }),
+            )
+          }
+        } else {
+          // Sem token/ID: solta o claim — o cron de recuperação sinaliza no painel.
+          try {
+            sendItem.set('claim_ticket', '')
+            $app.save(sendItem)
+          } catch (_) {}
+        }
+      }
     } catch (err) {
       console.error(
         '[meta/cycle] falha ao enfileirar resposta',
