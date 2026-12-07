@@ -535,7 +535,7 @@ routerAdd('POST', '/backend/v1/meta/webhook', (e) => {
             claimed.set('status', 'queued') // o cron de recuperação tenta de novo
             claimed.set('last_error', errFwd)
           }
-          claimed.set('claim_ticket', '')
+          claimed.set('claim_ticket', '') // solta o claim em TODO fim de etapa
           $app.save(claimed)
         } catch (_) {}
 
@@ -626,6 +626,9 @@ onRecordAfterUpdateSuccess((e) => {
     // remetente; o número é recuperado no processador (ver META_AUTHORIZED_PHONE)
     // e nunca é gravado em log ou em outro lugar.
     const nowIso = new Date().toISOString()
+    // v0.0.25a: o item de resposta recém-enfileirado fica nesta variável —
+    // o disparo imediato abaixo reclama (claim) exatamente ELE.
+    let item = null
     try {
       // Último item inbound do mesmo conversation_id → sender_phone_hash e wamid.
       const convRows = $app.findRecordsByFilter(
@@ -654,7 +657,7 @@ onRecordAfterUpdateSuccess((e) => {
       if (senderHash === '' || replyText === '') return
 
       const queueCol = $app.findCollectionByNameOrId('meta_cycle_queue')
-      const item = new Record(queueCol)
+      item = new Record(queueCol)
       item.set('kind', 'reply')
       item.set('wamid', srcWamid)
       item.set('sender_phone_hash', senderHash)
@@ -696,6 +699,8 @@ onRecordAfterUpdateSuccess((e) => {
       //    Claim atômico pelo ticket: se o cron já reclamou o item, este
       //    disparo desiste (nada é enviado duas vezes).
       const tCb = Date.now()
+      // v0.0.25a: `item` é o registro do reply recém-enfileirado (declarado
+      // acima como let) — o claim é feito sobre ELE, não sobre outra variável.
       const sendTicket = 'cb' + Date.now() + '_' + Math.floor(Math.random() * 100000)
       let sendItem = null
       try {
@@ -713,6 +718,9 @@ onRecordAfterUpdateSuccess((e) => {
         sendItem = $app.findRecordById('meta_cycle_queue', item.id)
       } catch (_) {
         sendItem = null
+      }
+      if (sendItem && sendItem.getString('claim_ticket') !== sendTicket) {
+        sendItem = null // cron venceu a disputa — nada duplicado
       }
 
       if (sendItem && sendItem.getString('claim_ticket') === sendTicket) {
@@ -766,8 +774,18 @@ onRecordAfterUpdateSuccess((e) => {
           let authBlockReason = ''
           const authPhoneDigits = readSecret('META_AUTHORIZED_PHONE').replace(/\D/g, '')
           const authHashCfg = readSecret('META_AUTHORIZED_HASH').trim().toLowerCase()
-          const hashRef = String((typeof payloadItemTo !== 'undefined' && payloadItemTo) || '')
+          // Destino do item de resposta: 'HASH:<sha256>' gravado no payload
+          // (nunca o número em claro).
+          const itemPayload = JSON.parse(sendItem.getString('payload') || '{}')
+          const hashRef =
+            itemPayload && typeof itemPayload === 'object' ? String(itemPayload.to || '') : ''
           const destHash = hashRef.startsWith('HASH:') ? hashRef.slice(5) : ''
+          const srcWamid =
+            itemPayload && typeof itemPayload === 'object' ? String(itemPayload.wamid || '') : ''
+          const replyText =
+            itemPayload && typeof itemPayload === 'object'
+              ? String(itemPayload.reply_text || '')
+              : ''
           let origHash = ''
           if (srcWamid !== '') {
             try {
@@ -1009,6 +1027,31 @@ onRecordAfterUpdateSuccess((e) => {
 cronAdd('meta_cycle_processor', '* * * * *', () => {
   const MAX_ATTEMPTS = 5
 
+  // ── v0.0.25a: claim atômico, a MESMA primitiva dos disparos imediatos
+  //    (webhook e callback). UPDATE condicional status='queued' → grava o
+  //    ticket deste corredor; só quem vê o próprio ticket de volta processa.
+  //    Isso garante que cron e disparos imediatos NUNCA processem o mesmo
+  //    item duas vezes (idempotência; item 6 do pedido). Itens com ticket
+  //    antigo (>2 min — corredor que crashou no meio do request) voltam a ser
+  //    reclamáveis: é a recuperação de itens "stuck" com TTL.
+  const claimItem = (id) => {
+    const ticket = 'cron' + Date.now() + '_' + Math.floor(Math.random() * 100000)
+    try {
+      $app
+        .db()
+        .newQuery(
+          "UPDATE meta_cycle_queue SET claim_ticket = {:t} WHERE id = {:id} AND status = 'queued' AND (claim_ticket IS NULL OR claim_ticket = '' OR updated < datetime('now', '-2 minutes'))",
+        )
+        .bind({ t: ticket, id: id })
+        .execute()
+      const rec = $app.findRecordById('meta_cycle_queue', id)
+      if (rec && rec.getString('claim_ticket') === ticket) return rec
+      return null // outro corredor (imediato) venceu a disputa
+    } catch (_) {
+      return null
+    }
+  }
+
   const readSecret = (name) => {
     let v = ''
     try {
@@ -1120,7 +1163,7 @@ cronAdd('meta_cycle_processor', '* * * * *', () => {
   }
 
   for (let i = 0; i < replies.length; i++) {
-    const item = replies[i]
+    let item = replies[i]
     const attempts = item.getInt('attempts')
     if (attempts >= MAX_ATTEMPTS) {
       try {
@@ -1130,6 +1173,12 @@ cronAdd('meta_cycle_processor', '* * * * *', () => {
       } catch (_) {}
       continue
     }
+
+    // ── v0.0.25a: claim atômico antes de qualquer trabalho — o webhook
+    //    imediato pode estar processando este mesmo item AGORA; sem o claim,
+    //    ambos enviariam. Quem não vê o próprio ticket desiste silenciosamente.
+    item = claimItem(item.id)
+    if (!item) continue
 
     let payload = null
     try {
@@ -1403,6 +1452,7 @@ cronAdd('meta_cycle_processor', '* * * * *', () => {
         item.set('status', 'queued') // retentativa com backoff (erro temporário)
         item.set('last_error', errMsg)
       }
+      item.set('claim_ticket', '') // fim do claim em TODO fim de etapa
       $app.save(item)
     } catch (_) {}
 
@@ -1448,7 +1498,7 @@ cronAdd('meta_cycle_processor', '* * * * *', () => {
   }
 
   for (let i = 0; i < inbounds.length; i++) {
-    const item = inbounds[i]
+    let item = inbounds[i]
     const attempts = item.getInt('attempts')
     if (attempts >= MAX_ATTEMPTS) {
       try {
@@ -1458,6 +1508,11 @@ cronAdd('meta_cycle_processor', '* * * * *', () => {
       } catch (_) {}
       continue
     }
+
+    // ── v0.0.25a: claim atômico (idem respostas) — sem duplicação entre o
+    //    disparo imediato do webhook e o cron de recuperação.
+    item = claimItem(item.id)
+    if (!item) continue
 
     let payload = null
     try {
@@ -1578,6 +1633,7 @@ cronAdd('meta_cycle_processor', '* * * * *', () => {
 
     try {
       item.set('attempts', attempts + 1)
+      item.set('claim_ticket', '') // fim do claim em TODO fim de etapa
       if (ok) {
         item.set('status', 'forwarded')
         item.set(
