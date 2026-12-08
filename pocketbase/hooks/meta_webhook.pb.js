@@ -270,6 +270,12 @@ routerAdd('POST', '/backend/v1/meta/webhook', (e) => {
   const eventType = statuses > 0 ? 'status' : messages > 0 ? 'message' : 'other'
 
   // 5a) Deduplicação por wamid (índice UNIQUE da migração 0065).
+  //     v0.0.29: eventos de STATUS (sent/delivered/read) chegam com o MESMO
+  //     wamid da mensagem de saída — em vez de descartar a transição como
+  //     duplicata, o receipt existente é ATUALIZADO para o status mais
+  //     avançado (sent < delivered < read). Assim cada mensagem conta uma
+  //     única vez (mesmo wamid + mesmo status não conta duas vezes) e a
+  //     confirmação real de entrega fica registrada.
   if (firstWamid !== '') {
     let dup = null
     try {
@@ -278,6 +284,17 @@ routerAdd('POST', '/backend/v1/meta/webhook', (e) => {
       dup = null // "no rows": não é duplicado
     }
     if (dup && dup.id) {
+      if (eventType === 'status') {
+        const STATUS_RANK = { sent: 1, delivered: 2, read: 3 }
+        const prevDs = String(dup.getString('delivery_status') || '')
+        const nextDs = String(firstStatus || '')
+        if ((STATUS_RANK[nextDs] || 0) > (STATUS_RANK[prevDs] || 0)) {
+          try {
+            dup.set('delivery_status', nextDs)
+            $app.save(dup)
+          } catch (_) {}
+        }
+      }
       return e.json(200, { received: true, duplicate: true })
     }
   }
@@ -859,6 +876,8 @@ onRecordAfterUpdateSuccess((e) => {
             let okSend = false
             let errMsg = ''
             let permanent = false
+            let authInvalidErr = ''
+            let outWamid = ''
             const tSend = Date.now()
             try {
               const res = $http.send({
@@ -879,7 +898,23 @@ onRecordAfterUpdateSuccess((e) => {
                 timeout: 15,
               })
               okSend = res.statusCode >= 200 && res.statusCode <= 299
-              if (!okSend) {
+              if (okSend) {
+                // v0.0.29: wamid da mensagem de saída devolvido pela Graph API
+                // no 2xx — chave de correlação com os status events (Entregues).
+                try {
+                  const bodyOk = res.json
+                  if (
+                    bodyOk &&
+                    typeof bodyOk === 'object' &&
+                    Array.isArray(bodyOk.messages) &&
+                    bodyOk.messages.length > 0 &&
+                    bodyOk.messages[0] &&
+                    typeof bodyOk.messages[0].id === 'string'
+                  ) {
+                    outWamid = bodyOk.messages[0].id
+                  }
+                } catch (_) {}
+              } else {
                 // Mesmo diagnóstico SEGURO do cron (v0.0.22): só campos de
                 // diagnóstico da Meta, sanitizados; nunca corpo completo.
                 const httpStatus = res.statusCode
@@ -941,6 +976,8 @@ onRecordAfterUpdateSuccess((e) => {
                   ')'
                 ).slice(0, 900)
                 permanent = cls === 'permanent'
+                // v0.0.29: token/autenticação da Meta recusados — auth inválida.
+                if (errCode === 190 || httpStatus === 401) authInvalidErr = errMsg
               }
             } catch (err) {
               errMsg = ('falha de rede/timeout: ' + String(err).slice(0, 200)).slice(0, 900)
@@ -952,6 +989,11 @@ onRecordAfterUpdateSuccess((e) => {
               if (okSend) {
                 sendItem.set('status', 'sent')
                 sendItem.set('last_error', '')
+                // v0.0.29: correlação da mensagem de saída (wamid devolvido no
+                // 2xx) e o instante REAL do envio — fontes de "Entregues" e de
+                // "Última resposta enviada" no painel.
+                if (outWamid !== '') sendItem.set('sent_wamid', outWamid)
+                sendItem.set('sent_at', sentAt)
               } else if (permanent) {
                 sendItem.set('status', 'error')
                 sendItem.set('last_error', errMsg)
@@ -971,6 +1013,13 @@ onRecordAfterUpdateSuccess((e) => {
               if (st && okSend) {
                 st.set('last_outbound_at', sentAt)
                 st.set('has_graph_send_ok', true)
+                // v0.0.29: auth validada COM DATA — um 2xx real acabou de ocorrer.
+                st.set('last_auth_validated_at', sentAt)
+                $app.save(st)
+              } else if (st && authInvalidErr !== '') {
+                // v0.0.29: auth explicitamente INVÁLIDA (190/401) — marcada via
+                // last_error estruturado, sem campo novo.
+                st.set('last_error', ('auth_invalid: ' + authInvalidErr).slice(0, 1000))
                 $app.save(st)
               }
             } catch (_) {}
@@ -1340,6 +1389,8 @@ cronAdd('meta_cycle_processor', '* * * * *', () => {
     let ok = false
     let errMsg = ''
     let permanent = false
+    let authInvalidErr = ''
+    let outWamid = ''
     try {
       const res = $http.send({
         url: 'https://graph.facebook.com/' + graphVersion + '/' + phoneNumberId + '/messages',
@@ -1358,7 +1409,22 @@ cronAdd('meta_cycle_processor', '* * * * *', () => {
         timeout: 15,
       })
       ok = res.statusCode >= 200 && res.statusCode <= 299
-      if (!ok) {
+      if (ok) {
+        // v0.0.29: wamid da mensagem de saída devolvido pela Graph API no 2xx.
+        try {
+          const bodyOk = res.json
+          if (
+            bodyOk &&
+            typeof bodyOk === 'object' &&
+            Array.isArray(bodyOk.messages) &&
+            bodyOk.messages.length > 0 &&
+            bodyOk.messages[0] &&
+            typeof bodyOk.messages[0].id === 'string'
+          ) {
+            outWamid = bodyOk.messages[0].id
+          }
+        } catch (_) {}
+      } else {
         // ── v0.0.22: diagnóstico SEGURO do erro da Meta.
         //    Lê a resposta JSON da Meta e extrai APENAS os campos de
         //    diagnóstico listados; nada do corpo completo, nem texto de
@@ -1434,6 +1500,8 @@ cronAdd('meta_cycle_processor', '* * * * *', () => {
           ')'
         ).slice(0, 900)
         permanent = cls === 'permanent'
+        // v0.0.29: token/autenticação da Meta recusados — auth inválida.
+        if (errCode === 190 || httpStatus === 401) authInvalidErr = errMsg
       }
     } catch (err) {
       errMsg = ('falha de rede/timeout: ' + String(err).slice(0, 200)).slice(0, 900)
@@ -1445,6 +1513,10 @@ cronAdd('meta_cycle_processor', '* * * * *', () => {
       if (ok) {
         item.set('status', 'sent')
         item.set('last_error', '')
+        // v0.0.29: correlação da mensagem de saída (wamid do 2xx) e o instante
+        // REAL do envio — mesmos campos do disparo imediato pós-callback.
+        if (outWamid !== '') item.set('sent_wamid', outWamid)
+        item.set('sent_at', sentAt)
       } else if (permanent) {
         item.set('status', 'error') // erro permanente: SEM retentativa
         item.set('last_error', errMsg)
@@ -1464,6 +1536,13 @@ cronAdd('meta_cycle_processor', '* * * * *', () => {
       if (st && ok) {
         st.set('last_outbound_at', sentAt)
         st.set('has_graph_send_ok', true)
+        // v0.0.29: auth validada COM DATA — um 2xx real acabou de ocorrer.
+        st.set('last_auth_validated_at', sentAt)
+        $app.save(st)
+      } else if (st && authInvalidErr !== '') {
+        // v0.0.29: auth explicitamente INVÁLIDA (190/401) — marcada via
+        // last_error estruturado, sem campo novo.
+        st.set('last_error', ('auth_invalid: ' + authInvalidErr).slice(0, 1000))
         $app.save(st)
       }
     } catch (_) {}
@@ -1723,66 +1802,186 @@ routerAdd('GET', '/backend/v1/meta/painel-status', (e) => {
   const hasPhoneNumberId = readSecret('META_PHONE_NUMBER_ID') !== ''
   const hasAuthorizedHash = readSecret('META_AUTHORIZED_HASH') !== ''
 
-  // ── v0.0.24: indicadores RECALCULADOS a cada consulta, direto das coleções
+  // ── v0.0.29: indicadores RECALCULADOS a cada consulta, direto das coleções
   //    reais (fonte da verdade) — nada de contadores acumulados no singleton.
-  //    Recebidas  = eventos event_type='message' gravados no webhook (mensagens
-  //                 reais; eventos administrativos como account_update e
-  //                 notificações de status ficam de fora).
-  //    Respondidas = itens de RESPOSTA da fila (kind=reply) com status='sent'
-  //                 — aceitos de fato pela Graph API (2xx).
-  //    Entregues  = eventos de status da Meta com delivery_status='sent'/'delivered'
-  //                 (confirmação de entrega, já gravados no webhook).
-  //    Ignoradas  = SOMENTE descartes pela política de autorização (regra do
-  //                 usuário): eventos sem sender_phone_hash (participante não
-  //                 autorizado). Outros descartes não contam.
-  //    Pendentes  = itens 'queued' na meta_cycle_queue (aguardando processamento).
-  //    Falhas     = itens 'error' na fila (processamento terminou com erro).
+  //    Recebidas  = mensagens reais únicas de usuários (event_type='message';
+  //                 dedup por wamid garantido pelo índice UNIQUE).
+  //    Respondidas = respostas únicas aceitas pela Graph API (kind=reply com
+  //                 status='sent').
+  //    Entregues  = confirmações delivered/read correlacionadas por sent_wamid
+  //                 de respostas originadas pelo app — testes manuais feitos
+  //                 no painel da Meta (wamid sem sent_wamid) ficam de fora;
+  //                 o dedup de status por wamid é feito no hook (um receipt
+  //                 por mensagem, sempre no status mais avançado).
+  //    Ignoradas  = bloqueadas pela autorização (hash do remetente ≠ hash
+  //                 autorizado) + descartes registrados na fila.
+  //    Pendentes  = aguardando processamento (status='queued', claim ativo ou
+  //                 não — itens com claim expirado voltam a ser reclamáveis).
+  //    Falhas     = itens terminados em error.
   let recebidas = 0
   let entregues = 0
   let ignoradas = 0
+  let respondidas = 0
+  let pendentes = 0
+  let falhas = 0
+  let lastInboundAt = ''
+  const isoMs = (v) => {
+    if (!v) return 0
+    const t = new Date(String(v).replace(' ', 'T')).getTime()
+    return Number.isNaN(t) ? 0 : t
+  }
+  const toIso = (ms) => (ms > 0 ? new Date(ms).toISOString() : '')
+
+  // ── Fila real (meta_cycle_queue): contadores, last_outbound_at (maior
+  //    sent_at REAL — o instante do 2xx, não um updated qualquer) e pares
+  //    (recebimento → resposta → envio) para as métricas de velocidade.
+  const sentWamidSet = {}
+  const replyPairs = []
+  const inboundMsByWamid = {}
+  let lastOutboundMs = 0
   try {
-    const evRows = $app.findRecordsByFilter('meta_webhook_events', 'id != ""', '', 0, 0)
-    for (let i = 0; i < evRows.length; i++) {
-      const et = evRows[i].getString('event_type')
-      if (et === 'message') recebidas++
-      else if (et === 'status') {
-        const ds = evRows[i].getString('delivery_status')
-        if (ds === 'sent' || ds === 'delivered') entregues++
-      } else ignoradas++
+    const qRows = $app.findRecordsByFilter('meta_cycle_queue', 'id != ""', '-created,id', 500, 0)
+    for (let i = 0; i < qRows.length; i++) {
+      const it = qRows[i]
+      const kind = it.getString('kind')
+      const status = it.getString('status')
+      if (kind === 'reply' && status === 'sent') {
+        respondidas++
+        const sw = it.getString('sent_wamid')
+        if (sw !== '') sentWamidSet[sw] = true
+        const sMs = isoMs(it.getString('sent_at'))
+        if (sMs > 0) {
+          if (sMs > lastOutboundMs) lastOutboundMs = sMs
+          let srcWamid = ''
+          try {
+            const p = JSON.parse(it.getString('payload') || '{}')
+            if (p && typeof p === 'object') srcWamid = String(p.wamid || '')
+          } catch (_) {
+            srcWamid = ''
+          }
+          replyPairs.push({
+            srcWamid: srcWamid,
+            replyCreated: it.getString('created') || '',
+            sentMs: sMs,
+          })
+        }
+      }
+      if (kind === 'inbound' && inboundMsByWamid[it.getString('wamid')] === undefined) {
+        let recvMs = 0
+        try {
+          const p = JSON.parse(it.getString('payload') || '{}')
+          if (p && typeof p === 'object' && p.received_at) recvMs = isoMs(p.received_at)
+        } catch (_) {
+          recvMs = 0
+        }
+        if (recvMs === 0) recvMs = isoMs(it.getString('created'))
+        if (recvMs > 0) inboundMsByWamid[it.getString('wamid')] = recvMs
+      }
+      if (status === 'queued') pendentes++
+      else if (status === 'error') falhas++
     }
   } catch (_) {}
+  const lastOutboundAt = toIso(lastOutboundMs)
+
+  // ── Eventos do webhook: Recebidas / Ignoradas / Entregues (delivered/read
+  //    correlacionados por sent_wamid — somente respostas do próprio app).
+  let evRows = []
+  try {
+    evRows = $app.findRecordsByFilter('meta_webhook_events', 'id != ""', '-created,id', 500, 0)
+  } catch (_) {
+    evRows = []
+  }
+  const authorizedHashPanel = readSecret('META_AUTHORIZED_HASH').trim().toLowerCase()
+  for (let k = 0; k < evRows.length; k++) {
+    const et = evRows[k].getString('event_type')
+    if (et === 'message') {
+      recebidas++
+      if (lastInboundAt === '') lastInboundAt = toIso(isoMs(evRows[k].getString('created')))
+      const h = evRows[k].getString('sender_phone_hash')
+      if (authorizedHashPanel !== '' && h !== '' && h !== authorizedHashPanel) ignoradas++
+    } else if (et === 'status') {
+      const ds = evRows[k].getString('delivery_status')
+      if ((ds === 'delivered' || ds === 'read') && sentWamidSet[evRows[k].getString('wamid')])
+        entregues++
+    }
+  }
   try {
     ignoradas += $app.countRecords('meta_cycle_queue', "kind = 'inbound' && status = 'ignored'")
   } catch (_) {
     ignoradas += 0
   }
 
-  let respondidas = 0
-  let pendentes = 0
-  let falhas = 0
-  let lastOutboundAt = ''
-  try {
-    const qRows = $app.findRecordsByFilter('meta_cycle_queue', 'id != ""', '', 0, 0)
-    for (let i = 0; i < qRows.length; i++) {
-      const status = qRows[i].getString('status')
-      if (qRows[i].getString('kind') === 'reply') {
-        if (status === 'sent') {
-          respondidas++
-          if (lastOutboundAt === '') lastOutboundAt = qRows[i].getString('updated') || ''
-        }
+  // ── Velocidade (SÓ métricas reais, a partir dos timestamps da fila):
+  //      ultima_resposta_ms = ciclo mais recente (recebimento → 2xx do envio)
+  //      media_resposta_ms  = média dos ciclos completos
+  //      maestro_ms         = média (recebimento → resposta do Maestro gravada)
+  //      envio_ms           = média (resposta gravada → 2xx do envio)
+  //    Sem medição suficiente → null (o painel mostra "Sem dados suficientes"
+  //    — NUNCA um valor inventado).
+  let ultimaRespostaMs = null
+  let mediaRespostaMs = null
+  let maestroMs = null
+  let envioMs = null
+  const MAX_CICLO_MS = 30 * 60 * 1000 // descarta pares com lag anômalo (backoff/cron)
+  let somaTotal = 0
+  let nTotal = 0
+  let somaMaestro = 0
+  let nMaestro = 0
+  let somaEnvio = 0
+  let nEnvio = 0
+  let melhorSentMs = 0
+  let melhorTotalMs = 0
+  for (let r = 0; r < replyPairs.length; r++) {
+    const pr = replyPairs[r]
+    const recvMs = pr.srcWamid !== '' ? inboundMsByWamid[pr.srcWamid] || 0 : 0
+    const cbMs = isoMs(pr.replyCreated)
+    if (recvMs > 0 && pr.sentMs > recvMs && pr.sentMs - recvMs < MAX_CICLO_MS) {
+      const total = pr.sentMs - recvMs
+      somaTotal += total
+      nTotal++
+      if (pr.sentMs > melhorSentMs) {
+        melhorSentMs = pr.sentMs
+        melhorTotalMs = total
       }
-      if (status === 'queued') pendentes++
-      else if (status === 'error') falhas++
+      if (cbMs > recvMs && cbMs < pr.sentMs) {
+        somaMaestro += cbMs - recvMs
+        nMaestro++
+        somaEnvio += pr.sentMs - cbMs
+        nEnvio++
+      }
     }
-  } catch (_) {}
+  }
+  if (nTotal > 0) {
+    ultimaRespostaMs = melhorTotalMs
+    mediaRespostaMs = Math.round(somaTotal / nTotal)
+    if (nMaestro > 0) {
+      maestroMs = Math.round(somaMaestro / nMaestro)
+      envioMs = Math.round(somaEnvio / nEnvio)
+    }
+  }
 
-  // ── Erros: ATIVO (o mais recente de um item que ainda NÃO foi sent — em
-  //    retentativa ou terminal) × HISTÓRICO (itens já sent ou antigos — ficam
-  //    preservados para auditoria; NADA é apagado). Após um envio bem-sucedido
-  //    o erro antigo deixa de ser apresentado como falha atual da integração.
+  // ── Erros: ATIVO × HISTÓRICO (v0.0.29). Erro atual = falha mais recente
+  //    POSTERIOR ao último envio bem-sucedido (updated do erro > maior sent_at).
+  //    Erros ANTERIORES ao último sucesso são históricos (com data/hora) e
+  //    NUNCA aparecem como indisponibilidade atual. Mensagens individuais que
+  //    falharam permanecem "nunca entregues" — nada é marcado como entregue.
   let currentError = ''
   let currentErrorAt = ''
   const errorHistory = []
+  let authInvalid = false
+  let lastAuthValidatedAt = ''
+  let hasGraphSendOkStored = false
+  try {
+    const st = $app.findFirstRecordByFilter('meta_integration_status', "singleton = 'meta'")
+    if (st) {
+      lastAuthValidatedAt = toIso(isoMs(st.getString('last_auth_validated_at')))
+      hasGraphSendOkStored = st.getBool('has_graph_send_ok')
+    }
+  } catch (_) {}
+  const authValidatedMs = isoMs(lastAuthValidatedAt)
+  // Referência de validação: a data gravada no singleton OU, na ausência dela,
+  // o último envio bem-sucedido (um 2xx prova o token tanto quanto).
+  const effectiveAuthMs = Math.max(authValidatedMs, lastOutboundMs)
   try {
     const errRows = $app.findRecordsByFilter(
       'meta_cycle_queue',
@@ -1792,58 +1991,53 @@ routerAdd('GET', '/backend/v1/meta/painel-status', (e) => {
       0,
     )
     for (let i = 0; i < errRows.length; i++) {
-      const isSent = errRows[i].getString('status') === 'sent'
-      const entry = {
-        at: errRows[i].getString('updated') || '',
-        message: errRows[i].getString('last_error').slice(0, 300),
-        resolved: isSent,
+      const at = errRows[i].getString('updated') || ''
+      const message = errRows[i].getString('last_error').slice(0, 300)
+      const atMs = isoMs(at)
+      const isError = errRows[i].getString('status') === 'error'
+      const posteriorAoSucesso = lastOutboundMs === 0 || atMs > lastOutboundMs
+      if (isError && posteriorAoSucesso && currentError === '') {
+        currentError = message
+        currentErrorAt = at
       }
-      if (!isSent && currentError === '') {
-        currentError = entry.message
-        currentErrorAt = entry.at
+      // Auth inválida: erro 190/401 POSTERIOR à última validação/sucesso.
+      if (
+        isError &&
+        atMs > effectiveAuthMs &&
+        (message.indexOf('error.code=190') !== -1 || message.indexOf('HTTP 401') !== -1)
+      ) {
+        authInvalid = true
       }
-      if (errorHistory.length < 10) errorHistory.push(entry)
+      if (errorHistory.length < 15) {
+        errorHistory.push({
+          at: toIso(atMs),
+          message: message,
+          resolved: !posteriorAoSucesso,
+        })
+      }
     }
   } catch (_) {}
 
-  // ── Última mensagem recebida (metadados apenas).
-  let lastInboundAt = ''
-  try {
-    const lastMsg = $app.findRecordsByFilter(
-      'meta_webhook_events',
-      "event_type = 'message'",
-      '-created,id',
-      1,
-      0,
-    )
-    if (lastMsg.length > 0) lastInboundAt = lastMsg[0].getString('created') || ''
-  } catch (_) {}
-
   // ── Autenticação de envio: "validada" exige EVIDÊNCIA de um 2xx real da
-  //    Graph API (v0.0.24). A existência do token META_ACCESS_TOKEN NÃO valida
-  //    nada — sem essa evidência, o painel mostra "presença de token apenas"
-  //    ou "não validada". A evidência é o flag has_graph_send_ok (migração
-  //    0069 + ciclo: true só após um item sent na fila) e, em última instância,
-  //    a existência de qualquer item sent na fila.
-  let hasGraphSendOk = false
-  try {
-    const st = $app.findFirstRecordByFilter('meta_integration_status', "singleton = 'meta'")
-    if (st) hasGraphSendOk = st.getBool('has_graph_send_ok')
-  } catch (_) {
-    hasGraphSendOk = false
-  }
+  //    Graph API (v0.0.24); a existência do token META_ACCESS_TOKEN NÃO valida
+  //    nada. v0.0.29: a validação tem DATA (last_auth_validated_at) e um erro
+  //    190/401 posterior à última validação marca a auth como inválida.
+  let hasGraphSendOk = hasGraphSendOkStored
   if (!hasGraphSendOk && respondidas > 0) hasGraphSendOk = true // fila = fonte da verdade
 
   const configOk =
     hasVerifyToken && hasAppSecret && hasAccessToken && hasPhoneNumberId && hasAuthorizedHash
   const webhookOk = hasVerifyToken && hasAppSecret
 
-  // Estado de autenticação: validada (2xx real) > presença de token > ausente.
-  const authStatus = hasGraphSendOk
-    ? 'validada'
-    : hasAccessToken
-      ? 'presenca_token'
-      : 'pendente_configuracao'
+  // Estado de autenticação: invalida (190/401 recente) > validada (2xx real) >
+  // presença de token > ausente.
+  const authStatus = authInvalid
+    ? 'invalida'
+    : hasGraphSendOk
+      ? 'validada'
+      : hasAccessToken
+        ? 'presenca_token'
+        : 'pendente_configuracao'
   // Envio (capacidade técnica): pronto quando token+ID existem — o painel
   // separa capacidade configurada de autenticação COMPROVADA.
   const sendStatus = hasAccessToken && hasPhoneNumberId ? 'pronto' : 'pendente_configuracao'
@@ -1856,7 +2050,9 @@ routerAdd('GET', '/backend/v1/meta/painel-status', (e) => {
     test_number_id: '1497729100099132',
     webhook_status: webhookOk ? 'ativo' : 'pendente_configuracao',
     auth_status: authStatus,
-    auth_send_ok: hasGraphSendOk, // v0.0.24: true SÓ com evidência de 2xx real
+    auth_send_ok: hasGraphSendOk, // exige has_graph_send_ok ou respondidas > 0
+    auth_validated_at: lastAuthValidatedAt,
+    auth_invalid: authInvalid,
     send_status: sendStatus,
     authorized_sender_status: hasAuthorizedHash ? 'cadastrado' : 'pendente_cadastro',
     config: {
@@ -1879,8 +2075,16 @@ routerAdd('GET', '/backend/v1/meta/painel-status', (e) => {
     },
     last_inbound_at: lastInboundAt,
     last_outbound_at: lastOutboundAt,
+    // Velocidade: só medições reais — null quando não há dados suficientes.
+    speed: {
+      ultima_resposta_ms: ultimaRespostaMs,
+      media_resposta_ms: mediaRespostaMs,
+      maestro_ms: maestroMs,
+      envio_ms: envioMs,
+      amostras: nTotal,
+    },
     current_error: currentError,
-    current_error_at: currentErrorAt,
+    current_error_at: toIso(isoMs(currentErrorAt)),
     error_history: errorHistory,
     overall_ok: configOk,
   })

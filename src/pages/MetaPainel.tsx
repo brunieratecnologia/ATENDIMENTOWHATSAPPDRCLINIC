@@ -5,7 +5,9 @@ import {
   ArrowLeft,
   CheckCircle2,
   CheckCheck,
+  ChevronDown,
   Clock,
+  Gauge,
   Inbox,
   MessageSquareText,
   PauseCircle,
@@ -28,13 +30,23 @@ export interface MetaPainelErrorEntry {
   resolved: boolean
 }
 
+export interface MetaPainelSpeed {
+  ultima_resposta_ms: number | null
+  media_resposta_ms: number | null
+  maestro_ms: number | null
+  envio_ms: number | null
+  amostras: number
+}
+
 export interface MetaPainelStatus {
   provider: string
   graph_api_version: string
   test_number_id: string
   webhook_status: 'ativo' | 'pendente_configuracao'
-  auth_status: 'validada' | 'presenca_token' | 'pronto' | 'pendente_configuracao'
+  auth_status: 'validada' | 'invalida' | 'presenca_token' | 'pronto' | 'pendente_configuracao'
   auth_send_ok?: boolean
+  auth_validated_at?: string
+  auth_invalid?: boolean
   send_status: 'pronto' | 'pendente_configuracao'
   authorized_sender_status: 'cadastrado' | 'pendente_cadastro'
   config: Record<string, boolean>
@@ -48,6 +60,7 @@ export interface MetaPainelStatus {
   }
   last_inbound_at: string
   last_outbound_at: string
+  speed?: MetaPainelSpeed
   current_error: string
   current_error_at: string
   error_history?: MetaPainelErrorEntry[]
@@ -61,6 +74,7 @@ const STATUS_LABELS: Record<string, string> = {
   pronto: 'Pronto',
   cadastrado: 'Cadastrado',
   validada: 'Validada (envio 2xx real)',
+  invalida: 'Inválida (erro 190/401)',
   presenca_token: 'Presença de token apenas',
   pendente_configuracao: 'Pendente de configuração',
   pendente_cadastro: 'Pendente de cadastro',
@@ -68,19 +82,24 @@ const STATUS_LABELS: Record<string, string> = {
 
 function StatusBadge({ status }: { status: string }) {
   const pending = status === PENDING || status === 'pendente_cadastro'
+  const invalid = status === 'invalida'
   const proven = status === 'validada'
   return (
     <Badge
       className={cn(
         'font-semibold',
-        proven
-          ? 'bg-emerald-500/20 text-emerald-100 border border-emerald-400/40'
-          : pending
-            ? 'bg-amber-500/15 text-amber-200 border border-amber-400/30'
-            : 'bg-emerald-500/15 text-emerald-100 border border-emerald-400/30',
+        invalid
+          ? 'bg-red-500/20 text-red-100 border border-red-400/40'
+          : proven
+            ? 'bg-emerald-500/20 text-emerald-100 border border-emerald-400/40'
+            : pending
+              ? 'bg-amber-500/15 text-amber-200 border border-amber-400/30'
+              : 'bg-emerald-500/15 text-emerald-100 border border-emerald-400/30',
       )}
     >
-      {pending ? (
+      {invalid ? (
+        <XCircle className="h-3 w-3 mr-1" />
+      ) : pending ? (
         <AlertTriangle className="h-3 w-3 mr-1" />
       ) : (
         <CheckCircle2 className="h-3 w-3 mr-1" />
@@ -90,11 +109,31 @@ function StatusBadge({ status }: { status: string }) {
   )
 }
 
+/**
+ * Todas as datas do painel no fuso America/Sao_Paulo (v0.0.29), sem
+ * ambiguidade (dia/mês/ano + hora com segundos).
+ */
 function formatDateTime(iso: string) {
   if (!iso) return '—'
   const d = new Date(iso)
   if (Number.isNaN(d.getTime())) return iso
-  return d.toLocaleString('pt-BR')
+  return d.toLocaleString('pt-BR', {
+    timeZone: 'America/Sao_Paulo',
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  })
+}
+
+function formatDurationMs(ms: number) {
+  if (ms < 1000) return `${Math.round(ms)} ms`
+  if (ms < 60_000) return `${(ms / 1000).toFixed(1).replace('.', ',')} s`
+  const min = Math.floor(ms / 60_000)
+  const s = Math.round((ms % 60_000) / 1000)
+  return `${min} min ${s} s`
 }
 
 type Tone = 'green' | 'amber' | 'red'
@@ -149,23 +188,51 @@ function StatCard({
 }
 
 /**
- * Painel de integração Meta Cloud API (homologação) — v0.0.24.
+ * Cartão de velocidade (v0.0.29): mostra a duração real medida pelo ciclo;
+ * quando não há medição suficiente (null), exibe "Sem dados suficientes" —
+ * NUNCA um valor inventado.
+ */
+function SpeedCard({ label, ms, hint }: { label: string; ms: number | null; hint?: string }) {
+  const hasData = ms !== null && Number.isFinite(ms)
+  return (
+    <div className="rounded-lg border border-[#F5F1E8]/15 bg-[#F5F1E8]/5 p-3 text-left">
+      <div className="flex items-center gap-1.5">
+        <Gauge className="h-3.5 w-3.5 text-[#D4B77D]" aria-hidden />
+        <p className="text-xs font-medium text-[#F5F1E8]/90">{label}</p>
+      </div>
+      <p
+        className={cn(
+          'mt-1 text-lg font-bold tabular-nums',
+          hasData ? 'text-[#D4B77D]' : 'text-[#F5F1E8]/50 font-normal text-sm italic',
+        )}
+      >
+        {hasData ? formatDurationMs(ms) : 'Sem dados suficientes'}
+      </p>
+      {hint && <p className="mt-0.5 text-[11px] leading-tight text-[#F5F1E8]/65">{hint}</p>}
+    </div>
+  )
+}
+
+/**
+ * Painel de integração Meta Cloud API (homologação) — v0.0.29.
  *
  * Os indicadores vêm SEMPRE de GET /backend/v1/meta/painel-status, que os
  * recalcula direto das coleções reais (meta_webhook_events e meta_cycle_queue)
  * a cada consulta — nada de contadores acumulados. O painel também atualiza
  * sozinho a cada 30 segundos (polling), preservando o botão Atualizar.
  *
- * Autenticação de envio: "Validada" só com evidência de 2xx real da Graph API
- * (envio bem-sucedido); a existência do token aparece como "Presença de token
- * apenas". Erros: o erro ATIVO (item ainda não sent) é destacado; o histórico
- * fica preservado para auditoria, com data/hora e marcação de resolvido.
+ * v0.0.29: todas as datas no fuso America/Sao_Paulo (a data do envio vem do
+ * sent_at REAL do 2xx); cartões de velocidade com medições reais do ciclo
+ * (null → "Sem dados suficientes"); autenticação com data de validação e
+ * estado "Inválida" em erro 190/401; histórico de erros RECOLHIDO por padrão
+ * (dados completos mantidos, só a apresentação muda).
  */
 export default function MetaPainel() {
   const { user } = useAuth()
   const [status, setStatus] = useState<MetaPainelStatus | null>(null)
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(true)
+  const [historyOpen, setHistoryOpen] = useState(false) // recolhido por padrão
   const mountedRef = useRef(true)
 
   const load = useCallback(async (silent = false) => {
@@ -212,7 +279,9 @@ export default function MetaPainel() {
     pending: 0,
     failed: 0,
   }
+  const speed = status?.speed
   const hasCurrentError = (status?.current_error ?? '') !== ''
+  const errorHistory = status?.error_history ?? []
 
   return (
     <div className="min-h-dvh bg-[#193C32] text-[#F5F1E8] px-4 sm:px-8 py-10">
@@ -320,6 +389,8 @@ export default function MetaPainel() {
                   <StatusBadge status={status.auth_status} />
                   <span className="text-[11px] leading-tight text-[#F5F1E8]/65">
                     "Validada" exige envio real aceito pela Graph API (2xx).
+                    {(status.auth_validated_at ?? '') !== '' &&
+                      ` Última validação: ${formatDateTime(status.auth_validated_at!)}.`}
                   </span>
                 </div>
                 <div className="flex flex-col gap-1.5">
@@ -368,7 +439,7 @@ export default function MetaPainel() {
                     tone="green"
                     active={stats.delivered > 0}
                     icon={CheckCheck}
-                    hint="Confirmação de entrega da Meta"
+                    hint="Entrega confirmada das respostas do app (por wamid)"
                   />
                   <StatCard
                     label="Ignoradas"
@@ -398,7 +469,40 @@ export default function MetaPainel() {
               </CardContent>
             </Card>
 
-            {/* Últimas mensagens */}
+            {/* Velocidade — só medições reais do ciclo (null = sem dados) */}
+            <Card className="bg-[#12291F]/90 border-[#D4B77D]/25">
+              <CardHeader>
+                <CardTitle className="font-serif text-lg text-white">
+                  Velocidade do atendimento
+                </CardTitle>
+              </CardHeader>
+              <CardContent>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                  <SpeedCard
+                    label="Última resposta"
+                    ms={speed?.ultima_resposta_ms ?? null}
+                    hint="Recebimento → envio 2xx"
+                  />
+                  <SpeedCard
+                    label="Média de resposta"
+                    ms={speed?.media_resposta_ms ?? null}
+                    hint="Média dos ciclos completos"
+                  />
+                  <SpeedCard
+                    label="Tempo do Maestro"
+                    ms={speed?.maestro_ms ?? null}
+                    hint="Recebimento → resposta do Maestro"
+                  />
+                  <SpeedCard
+                    label="Tempo total"
+                    ms={speed?.envio_ms ?? null}
+                    hint="Resposta gravada → envio 2xx"
+                  />
+                </div>
+              </CardContent>
+            </Card>
+
+            {/* Últimas mensagens — datas no fuso America/Sao_Paulo */}
             <Card className="bg-[#12291F]/90 border-[#D4B77D]/25">
               <CardHeader>
                 <CardTitle className="font-serif text-lg text-white">Últimas mensagens</CardTitle>
@@ -423,7 +527,7 @@ export default function MetaPainel() {
               </CardContent>
             </Card>
 
-            {/* Erros: atual × histórico (preservado para auditoria) */}
+            {/* Erros: atual × histórico (RECOLHIDO por padrão — v0.0.29) */}
             <Card
               className={cn(
                 'bg-[#12291F]/90',
@@ -434,7 +538,7 @@ export default function MetaPainel() {
                 <CardTitle className="font-serif text-lg text-white">Erros de integração</CardTitle>
               </CardHeader>
               <CardContent className="flex flex-col gap-4 text-sm">
-                {/* Erro ATIVO: o mais recente de um item ainda não resolvido. */}
+                {/* Erro ATIVO: o mais recente posterior ao último envio OK. */}
                 <div className="flex flex-col gap-1.5">
                   <span className="text-[#F5F1E8]/80 flex items-center gap-1.5 font-medium">
                     <XCircle className="h-3.5 w-3.5 text-red-300" /> Erro atual
@@ -456,45 +560,87 @@ export default function MetaPainel() {
                   )}
                 </div>
 
-                {/* Histórico: preservado para auditoria, com data/hora. */}
+                {/* Histórico: recolhido por padrão; expandir mantém os dados completos. */}
                 <div className="flex flex-col gap-1.5">
-                  <span className="text-[#F5F1E8]/80 font-medium">Histórico de erros</span>
-                  {(status.error_history ?? []).length === 0 ? (
-                    <span className="text-xs text-[#F5F1E8]/70">Nenhum erro registrado.</span>
-                  ) : (
-                    <ul className="flex flex-col gap-2">
-                      {(status.error_history ?? []).map((entry, i) => (
-                        <li
-                          key={`${entry.at}-${i}`}
-                          className={cn(
-                            'rounded-lg border p-2.5',
-                            entry.resolved
-                              ? 'border-[#F5F1E8]/15 bg-[#F5F1E8]/5'
-                              : 'border-amber-400/35 bg-amber-500/10',
-                          )}
-                        >
+                  <button
+                    type="button"
+                    aria-expanded={historyOpen}
+                    onClick={() => setHistoryOpen((v) => !v)}
+                    className="flex items-center gap-1.5 text-[#F5F1E8]/80 font-medium hover:text-white focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#D4B77D] rounded"
+                  >
+                    <ChevronDown
+                      className={cn(
+                        'h-4 w-4 transition-transform motion-reduce:transition-none',
+                        historyOpen && 'rotate-180',
+                      )}
+                      aria-hidden
+                    />
+                    Histórico de erros ({errorHistory.length})
+                  </button>
+                  {!historyOpen &&
+                    errorHistory.length > 0 &&
+                    (() => {
+                      const lastHist = errorHistory[0]
+                      return (
+                        <div className="rounded-lg border border-[#F5F1E8]/15 bg-[#F5F1E8]/5 p-2.5">
                           <div className="flex flex-wrap items-center justify-between gap-2">
                             <span className="text-xs font-mono text-[#F5F1E8]">
-                              {formatDateTime(entry.at)}
+                              {formatDateTime(lastHist.at)}
                             </span>
                             <Badge
                               className={cn(
                                 'text-[10px]',
-                                entry.resolved
+                                lastHist.resolved
                                   ? 'bg-emerald-500/15 text-emerald-100 border border-emerald-400/30'
                                   : 'bg-amber-500/15 text-amber-100 border border-amber-400/30',
                               )}
                             >
-                              {entry.resolved ? 'Resolvido' : 'Ativo'}
+                              {lastHist.resolved ? 'Resolvido' : 'Ativo'}
                             </Badge>
                           </div>
                           <p className="mt-1 text-xs text-[#F5F1E8]/90 break-words">
-                            {entry.message}
+                            {lastHist.message}
                           </p>
-                        </li>
-                      ))}
-                    </ul>
-                  )}
+                        </div>
+                      )
+                    })()}
+                  {historyOpen &&
+                    (errorHistory.length === 0 ? (
+                      <span className="text-xs text-[#F5F1E8]/70">Nenhum erro registrado.</span>
+                    ) : (
+                      <ul className="flex flex-col gap-2">
+                        {errorHistory.map((entry, i) => (
+                          <li
+                            key={`${entry.at}-${i}`}
+                            className={cn(
+                              'rounded-lg border p-2.5',
+                              entry.resolved
+                                ? 'border-[#F5F1E8]/15 bg-[#F5F1E8]/5'
+                                : 'border-amber-400/35 bg-amber-500/10',
+                            )}
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="text-xs font-mono text-[#F5F1E8]">
+                                {formatDateTime(entry.at)}
+                              </span>
+                              <Badge
+                                className={cn(
+                                  'text-[10px]',
+                                  entry.resolved
+                                    ? 'bg-emerald-500/15 text-emerald-100 border border-emerald-400/30'
+                                    : 'bg-amber-500/15 text-amber-100 border border-amber-400/30',
+                                )}
+                              >
+                                {entry.resolved ? 'Resolvido' : 'Ativo'}
+                              </Badge>
+                            </div>
+                            <p className="mt-1 text-xs text-[#F5F1E8]/90 break-words">
+                              {entry.message}
+                            </p>
+                          </li>
+                        ))}
+                      </ul>
+                    ))}
                 </div>
               </CardContent>
             </Card>
