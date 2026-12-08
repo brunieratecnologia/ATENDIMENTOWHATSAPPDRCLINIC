@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-08T00:28:23.387Z",
+  "generatedAt": "2026-12-08T00:50:26.587Z",
   "collections": [
     {
       "name": "users",
@@ -1721,6 +1721,12 @@
         {
           "name": "has_graph_send_ok",
           "type": "bool",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "last_auth_validated_at",
+          "type": "date",
           "required": false,
           "system": false
         }
