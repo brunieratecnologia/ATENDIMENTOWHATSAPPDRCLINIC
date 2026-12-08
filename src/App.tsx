@@ -9,7 +9,7 @@ import { Navigate, Outlet } from 'react-router-dom'
 import Layout from './components/Layout'
 import Index from './pages/Index'
 import Home from './pages/Home'
-import Conversas from './pages/Conversas'
+import CentralAtendimentos from './pages/Conversas'
 import CRM from './pages/CRM'
 import Agentes from './pages/Agentes'
 import Tarefas from './pages/Tarefas'
@@ -45,7 +45,7 @@ const App = () => (
             <Route element={<ProtectedRoute />}>
               <Route element={<Layout />}>
                 <Route path="/home" element={<Home />} />
-                <Route path="/conversas" element={<Conversas />} />
+                <Route path="/conversas" element={<CentralAtendimentos />} />
                 <Route path="/crm" element={<CRM />} />
                 <Route path="/agentes" element={<Agentes />} />
                 <Route path="/tarefas" element={<Tarefas />} />

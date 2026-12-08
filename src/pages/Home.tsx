@@ -806,7 +806,7 @@ export default function Home() {
                   <div
                     key={chat.id}
                     className="p-4 md:p-5 flex items-center gap-4 hover:bg-black/5 transition-colors cursor-pointer group min-h-[44px]"
-                    onClick={() => navigate(`/conversas?chat=${chat.id}`)}
+                    onClick={() => navigate('/conversas')}
                   >
                     <Avatar className="h-10 w-10 border border-border/50 shadow-sm shrink-0">
                       <AvatarImage src={chat.avatar_url} />
